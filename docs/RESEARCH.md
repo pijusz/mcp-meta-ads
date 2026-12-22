@@ -65,9 +65,7 @@ annotations: {
 
 ## 2. Meta Marketing API v23.0+ — implementation specifics
 
-> **Pin update (2026-05-11):** Default `META_GRAPH_API_VERSION` is now **`v25.0`** (released Feb 18, 2026; current stable). The v23-specific path examples below remain illustrative — endpoint shapes are stable across v23→v25. §2.7 lists what changed at each version boundary.
-
-Release dates: **v23.0** May 29, 2025 · **v24.0** Oct 8, 2025 · **v25.0** Feb 18, 2026. Each version typically lives ~2 years, so v23 sunsets ~Q3 2027.
+> **Pin:** `META_GRAPH_API_VERSION` defaults to **`v27.0`** (since 2026-12-22). Paths below that show v23 are illustrative. §2.7 lists what changed in each version, and has the end dates.
 
 ### 2.1 Async insights flow
 
@@ -138,7 +136,6 @@ Notable additions from research:
 | 100 | 1487006 | Invalid parameter — generic; check field shape |
 | 100 | 1487079 | Invalid ad creative spec |
 | 100 | 1487390 | "Adcreative Create Failed" — bad combination of fields |
-| 100 | 1487504 | Ad creative missing call-to-action or required object_story_spec field |
 | 100 | 1815105 | Invalid ad image/video reference |
 | 190 | 458 | App not installed for user |
 | 190 | 460 | Password changed → token invalid |
@@ -148,30 +145,11 @@ Notable additions from research:
 
 ### 2.5 Asset upload
 
-**Images — `POST /v23.0/act_X/adimages`:**
+**Images:** `POST /act_X/adimages` with `bytes=<base64>`. The server downloads `image_url` itself (public addresses only) and sends the bytes. The `url` in the response is temporary; use the `hash`.
 
-- `bytes=<base64>` body, OR
-- `url=<https url>` (Meta fetches and hashes — note: `url_to_hash` is the legacy alias)
-- multipart/form-data with file under any field name works; field name becomes `filename`
-- Response: `{ images: { "<filename>": { hash, url } } }`
-- Limits: 8 MB; JPG / PNG / GIF
+**Videos:** `POST /act_X/advideos`, either `file_url` or chunked: `upload_phase` = `start` → `transfer` (repeat with the offsets Meta returns) → `finish`, as in Meta's SDK. Wrong offset is subcode 1363037 and carries the expected offsets.
 
-**Videos — Resumable Upload API (recommended over legacy chunked):**
-
-```
-POST /v23.0/{APP_ID}/uploads?file_name=...&file_length=...&file_type=video/mp4
-  → { id: "upload:..." }  # session handle
-
-POST /v23.0/{upload-session-id}
-  Authorization: OAuth <token>
-  file_offset: 0
-  body: <binary>
-  → { h: "<file_handle>" }  # use as video_file_handle
-```
-
-Single-shot `source=<local path>` via multipart also works for < ~1 GB. Hard ceiling: ~10 GB / 4 hours.
-
-**Poll transcoding:** `GET /v23.0/{video_id}?fields=status`. Wait for `video_status === "ready"` before referencing.
+**Processing:** `GET /{video_id}?fields=status` until `video_status` is `ready`, then read `/{video_id}/thumbnails`.
 
 ### 2.6 CAPI (Conversions API)
 
@@ -188,7 +166,7 @@ Required: `event_name`, `event_time`, `action_source`. If `action_source="websit
 | `fn` / `ln` | first/last name | lowercase, trim |
 | `ge` | gender | `f` or `m`, lowercase |
 | `db` | date of birth | `YYYYMMDD` |
-| `ct` | city | lowercase, strip spaces/punct |
+| `ct` | city | lowercase, strip spaces/punct, keep non-Latin letters |
 | `st` | state | lowercase 2-letter code |
 | `zp` | zip | first 5 digits (US), lowercase rest |
 | `country` | country | lowercase 2-letter ISO |
@@ -202,7 +180,7 @@ Required: `event_name`, `event_time`, `action_source`. If `action_source="websit
 
 ### 2.7 Breaking changes by version
 
-We're pinned to **v26.0** (bumped 2026-10-23). The relevant version-boundary deltas:
+We're pinned to **v27.0** (bumped 2026-12-22). The relevant version-boundary deltas:
 
 #### ⏰ Imminent enforcement deadlines (2026)
 
@@ -212,7 +190,19 @@ We're pinned to **v26.0** (bumped 2026-10-23). The relevant version-boundary del
 | **2026-01-12** ✅ past | `7d_view` + `28d_view` attribution windows fully removed | Done. Default to `["1d_click","7d_click"]` — already enforced in `services/insights.ts`. |
 | **2026-01-15** ✅ past | Pre-2025-10-08 detailed-targeting interests stop delivering | Campaigns with affected interests halted. Duplicating auto-rewrites to the consolidated option. |
 | **2026-01-06** ✅ past | Flagged custom audience / custom conversion updates fail on **every live version** | Started v24-only Oct 2025; now global. Affects any campaign mutation that references a flagged audience. |
-| **2025-09-09** ✅ past | Pre-v22 Graph API calls rejected | Anything pinned older than v22.0 stopped working. We pin v25 so N/A. |
+| **2025-09-09** ✅ past | Pre-v22 Graph API calls rejected | Anything pinned older than v22.0 stopped working. N/A. |
+
+#### v27.0 (Nov 4, 2026) — **current pin**
+
+Source: [Marketing API v27.0 changelog](https://developers.facebook.com/documentation/ads-commerce/marketing-api/marketing-api-changelog/version27.0). Items marked † reach all versions about 90 days after release; Meta hadn't published the exact date when this was written.
+
+- **`product_extensions` can switch itself on** when Meta finds a matching catalog. Opt out with `create_creative` `creative_features: { product_extensions: 'OPT_OUT' }` or `advantage_plus: 'opt_out_all'`.
+- **`individual_setting.device` defaults to 1** † on Sales ad sets that target `user_device` / `user_os`, so ads can reach other devices. Set `device: false` in `build_targeting` to stay strict.
+- **`lookalike_spec.country` / `location_spec` are rejected** †. `create_lookalike` has no `country`.
+- **`POST /{catalog}/batch` removed.** We use `/items_batch`.
+- **`meta_moment_maker_spec`** errors on ad set writes. Not used.
+- **`phone_otp_verification_type`** on lead forms: pass it in `create_lead_form` `extra`.
+- **Graph protocol:** new apps can't use `ids`, `date_format` or `method` override; v28 removes them for everyone. Not used.
 
 #### v23.0 (May 29, 2025) — original baseline
 
@@ -254,13 +244,13 @@ We're pinned to **v26.0** (bumped 2026-10-23). The relevant version-boundary del
 - **`error_code` type widened: `uint` → `int`** on `GET /{ad-report-run-id}`. Negative values are now possible — typed-language SDKs need to widen the field. Our code uses `number` (signed) so fine.
 - **Legacy ASC/AAC block extends globally on 2026-05-19** (see deadlines table above).
 
-#### v26.0 (Jul 29, 2026) — **current pin**
+#### v26.0 (Jul 29, 2026)
 
 Source: developers.facebook.com/documentation/ads-commerce/marketing-api/marketing-api-changelog/version26.0 (the old `/docs/marketing-api/...version26.0` URL 404s) and /docs/graph-api/changelog/version26.0. Several items apply to **all versions on 2026-10-27**.
 
-- **Lookalike `country` / `location_spec` ignored** (all versions, 2026-09-01): Meta creates a countryless lookalike; locations come from the ad set. `create_lookalike` no longer sends `country` (param kept optional, deprecated).
-- **Explicit `targeting_automation.advantage_audience`** required for HEC/financial ad sets with constrained targeting (error `ADS_TARGETING__REQUIRE_EXPLICIT_ADVANTAGE_AUDIENCE_FLAG`). `create_adset` / `update_adset` take an `advantage_audience: 0|1` param.
-- **Placements:** Instagram Explore feed removed (v26+, explicit use errors); Messenger Stories (`story` in `messenger_positions`) silently dropped. `build_targeting` doesn't emit positions, so no code change; noted in tool descriptions.
+- **Lookalike `country` / `location_spec` ignored** (all versions, 2026-09-01): Meta creates a countryless lookalike; locations come from the ad set.
+- **Explicit `targeting_automation.advantage_audience`** required for HEC/financial ad sets with constrained targeting (error `ADS_TARGETING__REQUIRE_EXPLICIT_ADVANTAGE_AUDIENCE_FLAG`). Set `advantage_audience` in `build_targeting`.
+- **Placements:** Instagram Explore feed removed (v26+, explicit use errors); Messenger Stories (`story` in `messenger_positions`) silently dropped. `build_targeting` offers neither.
 - **Shops Ads default:** eligible creatives default to `destination_spec.destination_type = WEBSITE_AND_SHOP`; opt out with `WEBSITE_AND_SHOP_OPT_OUT`. Noted in `create_creative`.
 - **Poll ads removed** (`poll_spec`, `interactive_components_spec` type `poll`) and **`applink_treatment=web_only`** disallowed for Web+App campaigns (all versions 2026-10-27). Not used by our code; noted in descriptions.
 - **Delivery estimate** `daily_outcomes_curve` / `budget_guardrail` / `estimate_dau` removed. Not used.
@@ -281,15 +271,15 @@ Source: developers.facebook.com/documentation/ads-commerce/marketing-api/marketi
 
 #### Sunset clocks
 
-Meta keeps each version live for ~2 years. Third-party recaps cite **v22.0 sunset 2026-02-10** (one week before v25 shipped) — **not confirmed from a Meta-hosted source**; verify if a user needs to stay on v22. v23/v24/v25 sunsets aren't published yet.
+Marketing API versions end much sooner than Graph API versions. Source: [Marketing API versions](https://developers.facebook.com/documentation/ads-commerce/marketing-api/marketing-api-changelog/versions).
 
-| Version | Released | Expected sunset |
+| Version | Released | Marketing API ends |
 |---|---|---|
-| v22.0 | Jan 2025 | ~Feb 2026 (third-party, unverified) |
-| v23.0 | May 29, 2025 | ~Q3 2027 |
-| v24.0 | Oct 8, 2025 | ~Q4 2027 |
-| v25.0 | Feb 18, 2026 | 2027-02-23 (Meta version table) |
+| v23.0 | May 29, 2025 | 2026-06-09 (ended) |
+| v24.0 | Oct 8, 2025 | 2026-11-10 (ended) |
+| v25.0 | Feb 18, 2026 | 2027-02-23 |
 | v26.0 | Jul 29, 2026 | TBD |
+| v27.0 | Nov 4, 2026 | TBD |
 
 #### Caveats on this section
 
@@ -315,6 +305,8 @@ Meta keeps each version live for ~2 years. Third-party recaps cite **v22.0 sunse
   }
 }
 ```
+
+`EXTERN_ID` and `MADID` are sent raw; the other keys are hashed.
 
 Schema tokens: `EMAIL` · `PHONE` · `GEN` · `DOBY` · `DOBM` · `DOBD` · `LN` · `FN` · `FI` · `CT` · `ST` · `ZIP` · `COUNTRY` · `MADID` · `EXTERN_ID`. Pre-hashed: `EMAIL_SHA256` · `PHONE_SHA256`.
 
@@ -356,33 +348,19 @@ Other `type` values: `adgeolocation`, `adgeolocationmeta`, `adradiussuggestion`,
 
 ---
 
-## 4. Implementation checklist seeded from research
+## 4. Not verified against the live API
 
-For each phase in [SPEC.md §10](SPEC.md):
+These come from Meta's docs or SDK and are covered only by mocked tests. Check them on a test account before relying on them:
 
-- [x] **graphFetch** — already handles 4 / 17 / 32 / 613 / 80000–80004 retries.
-- [x] **Async insights polling** — 2s default base (`META_ADS_INSIGHTS_ASYNC_POLL_MS`), exponential up to 15s, terminal status `Job Completed | Failed | Skipped`, abort at `META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS`.
-- [x] **Default attribution windows** — `["1d_click", "7d_click"]` enforced in `services/insights.ts`.
-- [x] **Compact mode** — `run_insights({ compact: true })` strips `omni_*` / `offsite_*` action duplicates.
-- [x] **Breakdown auto-fix** — `platform_position` → ensures `publisher_platform`; `media_type` → clears `action_breakdowns`.
-- [ ] **Async-job failure metadata (v25)** — `pollAsyncJob` should pull `error_code` / `error_message` / `error_subcode` / `error_user_title` / `error_user_msg` from the failed GET response and pass through to `MetaApiError`. Currently surfaces a generic "Job Failed" message.
-- [ ] **`use_unified_attribution_setting`** — strip from caller params (ignored since 2025-06-10). Currently passed through.
-- [ ] **Video upload** — use Resumable Upload API path, not legacy chunked.
-- [ ] **Special ad categories** — when creating a campaign, accept `special_ad_categories?: string[]` and require `["NONE"]` if the caller doesn't pass it for non-restricted verticals.
-- [ ] **`is_adset_budget_sharing_enabled` (v24)** — when create_adset sets a budget at the ad-set level, surface this param. Default `true` matches Meta's recommendation.
-- [ ] **`placement_soft_opt_out` (v24)** — expose on `create_adset` for Sales/Leads objectives.
-- [ ] **`destination_spec` (v24)** — read back on `meta-ads://act_X/adcreatives/{id}` to expose Meta's resolved landing page. Add to creative resource fields.
-- [ ] **Daily budget +75% flexibility warning** — when `update_campaign` changes `daily_budget`, surface a hint that actual daily spend can be up to 75% over the cap (was 25% pre-v24). Important for any anomaly-detection downstream.
-- [ ] **Catalog Items Batch payload cap** — `bulk_upsert_products` must split into ≤30 MB requests (item count cap still 5,000).
-- [ ] **`allow_upsert` (v24)** — expose on `bulk_upsert_products` for create-or-update semantics.
-- [ ] **`lookalike_spec` validation (v24)** — make sure our Zod schema for `create_lookalike` matches Meta's strict validation rules; otherwise users get cryptic errors.
-- [ ] **`smart_promotion_type` strip (v25)** — if any caller-supplied campaign body contains this field, strip silently.
-- [ ] **`adinterestvalid`** — call before any `targeting` mutation that uses interests (interest taxonomy pruned 2025-03).
-- [ ] **Custom audience batching** — surface `session_id` / `batch_seq` / `last_batch_flag` correctly across multi-call uploads. Cap rows at 10,000 per request.
-- [ ] **PII hashing** — `services/pii.ts` already has the table; double-check against §2.6 + §2.8 when we wire it up.
-- [ ] **Flagged-audience preflight** — when creating/updating a campaign that references a custom audience or custom conversion, optionally pre-fetch the audience to check `delivery_status`. Otherwise the mutation fails with an opaque error (as of 2026-01-06, applies all versions).
-- [ ] **2026-05-19 deadline reminder** — if our roadmap reaches campaign creation before then, ensure we never let the caller create legacy ASC/AAC (objective + structure that Meta would reject globally after the deadline). Today's date is 2026-05-11; 8 days out.
-- [ ] **Error hints** — expand `utils/errors.ts` table with the new codes/subcodes (§2.3, §2.4).
+- Audience `rule` and `lookalike_spec` sent as JSON strings, and custom audiences created without a subtype.
+- `advantage_plus: 'opt_out_all'`: Meta accepting OPT_OUT for features that don't apply to the creative, and `audios: []`.
+- Chunked `/advideos` upload with a System User token.
+- The response shape of feed uploads.
+- `build_targeting` interests sent as `{ id }` without a name.
+- `get_leads` without `page_id`.
+- `account_controls`: whether audience controls can be written back exactly as read, and `{}` when there are none.
+- `existing_customers` on the ad account: writable in Meta's SDK, not described in the docs.
+- `asset_customization_rules` for Reels positions, which Meta's guide doesn't list.
 
 ---
 

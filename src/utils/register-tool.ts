@@ -1,6 +1,6 @@
 import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
-import type { ZodRawShape } from "zod";
+import { type ZodRawShape, z } from "zod";
 
 const READ_ONLY: ToolAnnotations = {
   readOnlyHint: true,
@@ -17,24 +17,16 @@ const ADDITIVE: ToolAnnotations = {
   openWorldHint: true,
 };
 
-/** Overwrites fields on an existing object; repeating the call with the same args is a no-op. */
-const OVERWRITE: ToolAnnotations = {
+/** Overwrites or removes something; repeating the call with the same args changes nothing more. */
+export const OVERWRITE: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
   idempotentHint: true,
   openWorldHint: true,
 };
 
-/** Removes / archives an object or its data. Repeat calls have no further effect. */
-const REMOVE: ToolAnnotations = {
-  readOnlyHint: false,
-  destructiveHint: true,
-  idempotentHint: true,
-  openWorldHint: true,
-};
-
-/** Unknown effect (e.g. raw_graph_post): assume the worst. */
-const WRITE: ToolAnnotations = {
+/** Unknown effect, or a change that must not be repeated blindly: assume the worst. */
+export const WRITE: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
   idempotentHint: false,
@@ -42,17 +34,25 @@ const WRITE: ToolAnnotations = {
 };
 
 /**
- * Derive MCP behaviour hints for a mutating tool from its name, so every
- * write tool gets accurate annotations without per-call boilerplate.
- * Exported for tests.
+ * Default hints for a mutating tool, from the verb its name starts with. A tool
+ * whose verb is misleading passes its own hints to `writeTool`.
  */
-export function writeAnnotationsFor(name: string): ToolAnnotations {
-  if (/^(delete|archive|remove)_/.test(name) || name === "raw_graph_delete")
-    return REMOVE;
-  if (/^(update|pause|resume)_/.test(name) || name === "bulk_upsert_products")
+function writeAnnotationsFor(name: string): ToolAnnotations {
+  if (/^(delete|archive|remove|update|pause|resume|replace)_/.test(name)) {
     return OVERWRITE;
+  }
   if (/^(create|duplicate|upload|add|send)_/.test(name)) return ADDITIVE;
   return WRITE;
+}
+
+/**
+ * Reject arguments a tool doesn't know. The SDK's default is to drop them, so a
+ * misspelled setting would look applied while the ad ran without it.
+ */
+function strict<Args extends ZodRawShape>(shape: Args): Args {
+  // registerTool accepts a schema as well as a shape; its types only infer
+  // handler arguments from the shape.
+  return z.strictObject(shape) as unknown as Args;
 }
 
 export function readTool<Args extends ZodRawShape>(
@@ -64,7 +64,7 @@ export function readTool<Args extends ZodRawShape>(
 ) {
   return server.registerTool(
     name,
-    { description, inputSchema, annotations: READ_ONLY },
+    { description, inputSchema: strict(inputSchema), annotations: READ_ONLY },
     handler,
   );
 }
@@ -75,10 +75,15 @@ export function writeTool<Args extends ZodRawShape>(
   description: string,
   inputSchema: Args,
   handler: ToolCallback<Args>,
+  annotations: ToolAnnotations = writeAnnotationsFor(name),
 ) {
   return server.registerTool(
     name,
-    { description, inputSchema, annotations: writeAnnotationsFor(name) },
+    {
+      description,
+      inputSchema: strict(inputSchema),
+      annotations,
+    },
     handler,
   );
 }

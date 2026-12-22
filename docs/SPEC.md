@@ -11,7 +11,7 @@
 
 ## 1. Goal
 
-A Model Context Protocol server that exposes Meta's Marketing API (Graph API v26.0) to AI clients so that an LLM agent can:
+A Model Context Protocol server that exposes Meta's Marketing API (Graph API v27.0) to AI clients so that an LLM agent can:
 
 - **Read** the full ads hierarchy + insights (account → campaign → ad set → ad → creative → audience).
 - **Mutate** every writable surface: create, update, pause/resume, archive, delete.
@@ -37,10 +37,10 @@ Each row below was an explicit choice during the planning interview. **Rationale
 | 4 | **Tool shape** | **Resource-first** for reads, **tools** for mutations. Markdown docs explain how to switch surface if the client doesn't support resources well. | Cleanest MCP design. Mutations stay imperative. Tradeoff: resources support is uneven across MCP clients — documented escape hatches mitigate. |
 | 5 | **Resource URI scheme** | `meta-ads://act_<id>/<resource>[/<id>][?query]` — account always explicit. | No hidden default-account state. Forces the agent to list accounts before acting. |
 | 6 | **Insights depth** | Full surface + **auto-async fallback**. Sync by default; transparently flips to async job + polling when Meta requires it. | One-call ergonomics; LLM never has to think about async unless polling exceeds a configurable timeout. |
-| 7 | **Asset upload** | **Local file paths only** in v0.1 (`image_path: "/abs/path.jpg"`). URL/base64 deferred. | Matches stdio MCP deployment (server runs on user's machine). Avoids context bloat from base64. |
-| 8 | **Rate-limit posture** | **Header-aware adaptive backoff** — parse `X-Business-Use-Case-Usage` + `X-App-Usage` on every response, proactively slow at >75%, exponential backoff on 429/throttle subcodes. | Meta throttling is brutal and per-account; reactive-only retries leave agents stuck. |
+| 7 | **Asset upload** | **Local file paths or public HTTPS URLs.** Base64 isn't accepted. | Matches stdio MCP deployment (server runs on user's machine). Avoids context bloat from base64. |
+| 8 | **Rate-limit posture** | **Header-aware adaptive backoff** — parse `X-Business-Use-Case-Usage` + `X-App-Usage` on every response, proactively slow at >75%, exponential backoff on 429/throttle subcodes. | Meta throttling is brutal and per-account; reactive-only retries leave agents stuck. After a timeout or 5xx, writes are re-sent only when that can't create a duplicate. |
 | 9 | **PII hashing for audiences** | **Server hashes raw PII** (lowercases/trims/normalizes per Meta spec, then SHA256). | Removes the #1 footgun (hash-of-raw-email producing zero matches). Stdio MCP runs locally, so PII never leaves the user's machine. |
-| 10 | **API version pinning** | **Pin to `v26.0`** in code (initially planned v23.0 — bumped to v25.0 on 2026-05-11, to v26.0 on 2026-10-23); bump in a minor release after testing. Override available via `META_GRAPH_API_VERSION` env. | Predictable; mirrors mcp-gads's pin-and-bump posture. |
+| 10 | **API version pinning** | **Pin to `v27.0`** in code (initially planned v23.0 — bumped to v25.0 on 2026-05-11, to v26.0 on 2026-10-23, to v27.0 on 2026-12-22); bump in a minor release after testing. Override available via `META_GRAPH_API_VERSION` env. | Predictable; mirrors mcp-gads's pin-and-bump posture. |
 | 11 | **Conversions API scope** | **Full CAPI — read + write events.** | Consistent with the no-gate philosophy. Includes test_events and live events. Documented warning that bad event_id usage corrupts attribution. |
 | 12 | **Targeting spec helpers** | **Builder-style helpers** — `build_targeting({ countries: ['US'], age: [25, 54], interests: ['fitness'] })` internally does lookups + assembles Meta's nested spec. Plus the raw spec is always accepted as an escape hatch. | Highest LLM ergonomics; LLM works with human concepts, not FB-internal interest IDs. |
 | 13 | **Pagination** | **One page at a time with cursors.** Each resource read returns one page + `next_cursor`. | Honest about the underlying model. LLM must explicitly request more. Token-conscious. |
@@ -125,7 +125,7 @@ src/
 |---|---|---|
 | `META_ADS_ACCESS_TOKEN` | ✓ | System User token from Business Manager. Long-lived (effectively non-expiring unless revoked). |
 | `META_ADS_APP_SECRET` | optional | If present, all requests include `appsecret_proof` for additional security (HMAC-SHA256 of the token with the app secret). |
-| `META_GRAPH_API_VERSION` | optional | Defaults to `v26.0`. Documented but not encouraged to override. |
+| `META_GRAPH_API_VERSION` | optional | Defaults to `v27.0`. Documented but not encouraged to override. |
 | `META_ADS_RATE_LIMIT_THRESHOLD` | optional | Default `75` — when any usage counter exceeds this %, server inserts proactive backoff. |
 | `META_ADS_DEFAULT_PAGE_SIZE` | optional | Default `25` (Meta's own default). |
 | `META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS` | optional | Default `120000` (2 min) — abort polling after this. |
@@ -182,10 +182,10 @@ meta-ads://biz_<id>/assets                           # BM assets (ad accounts, p
 
 All list/insights resources accept:
 - `?cursor=<after_cursor>` — next-page cursor (returned by previous read as `next_cursor`).
-- `?limit=<n>` — page size override (caps at `100`).
+- `?limit=<n>` — page size override. For insights it is the maximum number of rows (default 500, max 5000).
 - `?fields=<comma_separated>` — override default field selection.
 
-Insights additionally accepts the full Meta query surface: `level`, `date_preset` OR (`time_range.since`, `time_range.until`), `time_increment`, `breakdowns`, `action_breakdowns`, `action_attribution_windows`, `use_unified_attribution_setting`, `filtering`.
+Insights additionally accepts the full Meta query surface: `level`, `date_preset` OR (`time_range.since`, `time_range.until`), `time_increment`, `breakdowns`, `action_breakdowns`, `action_attribution_windows`, `filtering`, `after` (same as `cursor`), `compact`. `since` / `until` work as short names. Unknown parameters and invalid values are rejected, so a typo can't return numbers for a different question.
 
 ### 5.3 Per-resource response shape
 
@@ -227,7 +227,7 @@ Every mutation tool description starts with **⚠️ WRITE OPERATION** (parity w
 
 #### Creatives
 - `upload_image(act_id, image_path)` → returns `image_hash`.
-- `upload_video(act_id, video_path)` → returns `video_id` after transcoding completes (polled).
+- `upload_video(act_id, video_path)` → returns `video_id`; check readiness with `get_video_status`.
 - `create_creative(act_id, { name, object_story_spec | asset_feed_spec, ... })`
 - `update_creative(creative_id, partial)`
 
@@ -235,7 +235,7 @@ Every mutation tool description starts with **⚠️ WRITE OPERATION** (parity w
 - `create_custom_audience(act_id, name, subtype, ...)`
 - `add_users_to_audience(audience_id, { emails?, phones?, names?, dobs?, ... })` — **server hashes raw PII per Meta spec.**
 - `remove_users_from_audience(audience_id, { emails?, ... })`
-- `create_lookalike(act_id, source_audience_id, country, ratio)`
+- `create_lookalike(act_id, source_audience_id, ratio)` — countries come from the ad set.
 - `update_audience(audience_id, partial)` / `delete_audience(audience_id)`
 - Optional: `share_audience(audience_id, target_business_id)`.
 
@@ -263,7 +263,7 @@ Every mutation tool description starts with **⚠️ WRITE OPERATION** (parity w
 
 The resource path covers most reads. For very complex queries it's awkward to encode in a URI, so there's a tool wrapper:
 
-- `run_insights(act_id, { level, fields, breakdowns?, action_breakdowns?, time_range OR date_preset, time_increment?, action_attribution_windows?, filtering?, use_unified_attribution_setting?, limit? })`
+- `run_insights(act_id, { level, fields, breakdowns?, action_breakdowns?, time_range OR date_preset, time_increment?, action_attribution_windows?, filtering?, limit?, after?, compact? })`
   - Returns TSV by default.
   - If Meta returns "this query must be async" (or estimated rows × cols > heuristic threshold), the server transparently POSTs an async report job, polls (exponential backoff up to `META_ADS_INSIGHTS_ASYNC_POLL_MS`), and returns the final dataset.
   - If the poll exceeds `META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS`, returns the `report_run_id` so the caller can resume with `get_insights_job(report_run_id)`.
@@ -300,7 +300,7 @@ Why TSV not CSV: insights field values can contain commas (e.g. `"action_destina
 3. Issue request, parse JSON.
 4. Inspect `X-Business-Use-Case-Usage` + `X-App-Usage` headers; record per-account counters.
 5. Adaptive backoff: if any counter > `META_ADS_RATE_LIMIT_THRESHOLD`, sleep with jitter before returning (the request already succeeded; backoff protects the next call).
-6. On 429 / `error.code === 4` / `error.code === 17` / `error.code === 32` / `error_subcode === 1487504` / `error_subcode === 2446079` / 5xx → exponential backoff retry (3 attempts, base 1s, factor 2, jitter 0–500ms).
+6. On 429 / `error.code === 4` / `error.code === 17` / `error.code === 32` / `error_subcode === 2446079` → exponential backoff retry. After a 5xx, timeout or network error, re-send only when repeating is safe (see AGENTS.md, Retries).
 7. Translate Meta error envelope to a typed `MetaApiError` with `code`, `subcode`, `message`, `fbtrace_id`, plus a human-readable `hint` from a lookup table for common subcodes.
 
 ### 7.2 Public API
@@ -347,16 +347,16 @@ Per Meta's [customer file spec](https://developers.facebook.com/docs/marketing-a
 |---|---|
 | `email` | lowercase, trim |
 | `phone` | digits only, retain country code, strip leading `+` and zeros |
-| `first_name` / `last_name` | lowercase, strip accents, strip whitespace and punctuation, no `Mr/Mrs/Jr` |
+| `first_name` / `last_name` | see `services/pii.ts`; accents and non-Latin letters are kept |
 | `dob` | `YYYYMMDD` |
-| `city` | lowercase, strip whitespace, strip punctuation |
+| `city` | lowercase, strip whitespace and punctuation; fold accents to a-z for audiences, keep them for CAPI |
 | `state` | 2-letter code, lowercase (US/CA), full lowercase otherwise |
 | `zip` | first 5 chars (US), lowercase rest |
 | `country` | 2-letter ISO, lowercase |
 | `gender` | `m` or `f` |
-| `madid` (mobile ad id) | lowercase, no further normalization |
+| `madid` (mobile ad id) | lowercase, sent **unhashed** |
 
-All hashing happens in `services/pii.ts`. **No raw PII is logged.** Debug logs explicitly redact PII fields. Unit tests verify the normalization matches Meta's worked examples.
+All hashing happens in `services/pii.ts`; customer lists go through `services/audience-upload.ts`, which sends only hashed data. **No raw PII is logged.** Debug logs explicitly redact PII fields. Unit tests verify the normalization matches Meta's worked examples.
 
 ---
 
@@ -374,7 +374,6 @@ All hashing happens in `services/pii.ts`. **No raw PII is logged.** Debug logs e
 | 200 | — | "Permission denied — System User needs the appropriate role on the BM/ad account." |
 | 270 | — | "App not allowed to call this endpoint — check `ads_management` permission." |
 | 368 | — | "Temporarily blocked for policies violations." |
-| — | 1487504 | "Throttle on insights — auto-async will engage." |
 
 The table is extended over time as we hit new subcodes.
 
@@ -487,6 +486,7 @@ This document is the single source of truth for v0.x design. When a decision cha
 3. Add a dated **changelog** entry below.
 
 ### Changelog
+- **2026-12-22** — v27.0 pin. Tools for video, lead forms, custom conversions, dataset quality, feeds, account health and automated rules. `validate_only`, safe write retries, strict tool arguments. The README has the current tool list; §6 describes the original plan.
 - **2026-05-11** — Initial draft. All 15 decisions from interview captured.
 - **2026-05-11** — Bumped pinned Graph API version from `v23.0` → `v25.0` (released Feb 18, 2026; current stable as of bump date). Decision row #10 updated.
 - **2026-05-11** — `docs/RESEARCH.md` §2.7 expanded with v24/v25 version-boundary deltas + 2025–2026 OCC timeline. Implementation checklist (§4) reorganized to mark completed items and add v24/v25-specific TODOs (`is_adset_budget_sharing_enabled`, `placement_soft_opt_out`, `destination_spec`, daily-budget +75% flexibility warning, async-job failure metadata, `smart_promotion_type` strip, flagged-audience preflight). Flagged the **2026-05-19 global Advantage+ enforcement deadline** (8 days out) — any campaign-creation work before then must not allow legacy ASC/AAC.

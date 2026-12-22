@@ -21,6 +21,8 @@ const SINGLE_FIELDS = [
   "automatic_matching_fields",
   "enable_automatic_matching",
   "first_party_cookie_status",
+  "is_crm",
+  "is_consolidated_container",
   "is_unavailable",
   "owner_ad_account",
   "owner_business",
@@ -34,7 +36,7 @@ export function registerPixelResources(server: McpServer): void {
     defaultFields: LIST_FIELDS,
     title: "Meta Pixels on an ad account",
     description:
-      "Pixels associated with an ad account. Pass the pixel `id` into CAPI tools (send_conversion_events, read_pixel_events) or into adset promoted_object.",
+      "Pixels associated with an ad account. Pass the pixel `id` into CAPI tools (send_conversion_events, read_pixel_events, get_dataset_quality) or into adset promoted_object.",
     priority: 0.75,
   });
 

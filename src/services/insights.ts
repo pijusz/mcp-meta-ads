@@ -1,51 +1,150 @@
+import { z } from "zod";
 import { getEnv } from "@/config/env";
-import { graphFetch } from "@/services/meta-graph-api";
+import { graphFetch, graphPaginate, sleep } from "@/services/meta-graph-api";
 import { MetaApiError } from "@/utils/errors";
 import { log } from "@/utils/logger";
+import { AFTER, JSON_OBJECT } from "@/utils/schemas";
+import { redactTokens } from "@/utils/tool-response";
+import { rowsToTsv } from "@/utils/tsv";
 
 /**
  * Insights runner with auto-async fallback.
  *
  * 1. Tries the sync `GET /act_X/insights` path.
- * 2. If Meta says "too much data" (subcode 1487504, or the message
- *    explicitly asks for async), transparently POSTs an async report
- *    job and polls to completion.
- * 3. Returns the full result set (paginates internally on async).
+ * 2. If Meta says the query is too large, POSTs an async report job and polls
+ *    it to completion.
+ * 3. Follows pages up to `limit` rows, then returns `next_cursor` so a
+ *    truncated result is never mistaken for a complete one.
  *
  * Pollers honour `META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS` and
  * `META_ADS_INSIGHTS_ASYNC_POLL_MS` from env.
  */
 
-export type InsightsLevel = "account" | "campaign" | "adset" | "ad";
+const DEFAULT_ROW_LIMIT = 500;
+const PAGE_SIZE = 500;
 
-export interface InsightsTimeRange {
-  since: string; // YYYY-MM-DD
-  until: string;
+const DATE_PRESETS = [
+  "today",
+  "yesterday",
+  "last_3d",
+  "last_7d",
+  "last_14d",
+  "last_28d",
+  "last_30d",
+  "last_90d",
+  "last_week_mon_sun",
+  "last_week_sun_sat",
+  "this_week_mon_today",
+  "this_week_sun_today",
+  "this_month",
+  "last_month",
+  "this_quarter",
+  "last_quarter",
+  "this_year",
+  "last_year",
+  "maximum",
+  "data_maximum",
+] as const;
+
+const DATE = z
+  .string("Must be a YYYY-MM-DD date.")
+  .regex(/^\d{4}-\d\d-\d\d$/, "Must be a YYYY-MM-DD date.")
+  .describe("YYYY-MM-DD");
+
+/** Everything an insights query accepts. The tool publishes it as its input schema. */
+export const INSIGHTS_QUERY = {
+  level: z
+    .enum(["account", "campaign", "adset", "ad"])
+    .optional()
+    .describe("Aggregation level. Default: campaign."),
+  fields: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Insights fields. Default: impressions, clicks, spend, actions. Common adds: cpc, ctr, cpm, reach, frequency, video_p25_watched_actions, conversions.",
+    ),
+  breakdowns: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Row breakdowns (e.g. age, gender, publisher_platform, country). Some combinations are incompatible — the server auto-fixes the common ones.",
+    ),
+  action_breakdowns: z
+    .array(z.string())
+    .optional()
+    .describe("How to split the actions array (e.g. action_type, action_destination)."),
+  time_range: z
+    .strictObject({ since: DATE, until: DATE })
+    .optional()
+    .describe("Explicit date range. Mutually exclusive with date_preset."),
+  date_preset: z
+    .enum(DATE_PRESETS)
+    .optional()
+    .describe("Not together with time_range. Meta defaults to last_30d."),
+  time_increment: z
+    .union([
+      z
+        .string()
+        .regex(
+          /^(monthly|all_days|[1-9]\d*)$/,
+          "Must be a number of days, 'monthly' or 'all_days'.",
+        ),
+      z.number().int().min(1),
+    ])
+    .optional()
+    .describe(
+      "Bucket size. Number = days (e.g. 1 = daily). Strings: 'monthly', 'all_days'.",
+    ),
+  // Omitted by default, so each ad set's own attribution setting applies.
+  action_attribution_windows: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Adds a column per window: 1d_click, 7d_click, 28d_click, 1d_view, 1d_ev, incrementality.",
+    ),
+  filtering: z
+    .array(JSON_OBJECT)
+    .optional()
+    .describe(
+      "Server-side row filters, e.g. [{field:'campaign.name', operator:'CONTAIN', value:'Brand'}]",
+    ),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(5000)
+    .optional()
+    .describe("Maximum rows. Default 500; next_cursor is returned when more exist."),
+  after: AFTER,
+  compact: z
+    .boolean()
+    .optional()
+    .describe("Drop omni_* actions that exactly repeat another row. Loses no numbers."),
+};
+
+const QUERY_SCHEMA = z.strictObject(INSIGHTS_QUERY);
+type InsightsQuery = z.infer<typeof QUERY_SCHEMA>;
+
+function parseQuery(input: Record<string, unknown>): InsightsQuery {
+  const parsed = QUERY_SCHEMA.safeParse(input);
+  if (parsed.success) return parsed.data;
+  const problems = parsed.error.issues.map(({ path, message }) =>
+    path.length > 0 ? `${path.join(".")}: ${message}` : message,
+  );
+  throw new MetaApiError({ message: `Invalid insights query. ${problems.join("; ")}` });
 }
 
-export interface InsightsQuery {
-  level?: InsightsLevel;
-  fields?: string[];
-  breakdowns?: string[];
-  action_breakdowns?: string[];
-  time_range?: InsightsTimeRange;
-  date_preset?: string;
-  time_increment?: string | number;
-  /**
-   * Default `["1d_click","7d_click"]`. 7d-view / 28d-view were removed
-   * by Meta in Jan 2026 (docs/RESEARCH.md §2.7).
-   */
-  action_attribution_windows?: string[];
-  filtering?: Array<Record<string, unknown>>;
-  limit?: number;
-  /**
-   * If true, strip duplicate `omni_*` entries from `actions[]` rows
-   * (saves ~60% of tokens — see docs/RESEARCH.md §3 / pipeboard).
-   */
-  compact?: boolean;
+export interface InsightsResult {
+  data: InsightsRow[];
+  mode: "sync" | "async";
+  report_run_id?: string;
+  /** Present when more rows exist. */
+  next_cursor?: string;
+  /** Anything done to the query that the caller didn't ask for. */
+  notes: string[];
 }
 
-export type InsightsRow = Record<string, unknown>;
+type InsightsRow = Record<string, unknown>;
 
 /**
  * Fields the LLM should never have to specify but Meta requires us to send.
@@ -55,60 +154,94 @@ const DEFAULT_FIELDS = ["impressions", "clicks", "spend", "actions"];
 const TERMINAL_FAILED = new Set(["Job Failed", "Job Skipped"]);
 const MAX_POLL_MS = 15_000;
 
-/**
- * Some breakdowns are mutually incompatible or require specific
- * companion fields. We "auto-fix" the most common mistakes the LLM
- * makes so users don't get cryptic API errors (docs/RESEARCH.md §3).
- */
-function applyBreakdownFixes(query: InsightsQuery): InsightsQuery {
-  const fixed: InsightsQuery = { ...query };
-  const breakdowns = new Set(fixed.breakdowns ?? []);
+/** Breakdowns that return empty results until enabled per account in Ads Manager. */
+const OPT_IN_BREAKDOWNS = [
+  "impression_device",
+  "hourly_stats_aggregated_by_audience_time_zone",
+  "frequency_value",
+];
 
-  // `platform_position` requires `publisher_platform`.
-  if (breakdowns.has("platform_position")) {
+/**
+ * Reject queries Meta answers with nothing, and repair common breakdown
+ * mistakes. Every repair is reported in `notes`.
+ */
+function prepareQuery(raw: InsightsQuery): {
+  query: InsightsQuery;
+  notes: string[];
+} {
+  if (raw.date_preset && raw.time_range) {
+    throw new MetaApiError({ message: "Pass date_preset or time_range, not both." });
+  }
+  const removed = raw.action_attribution_windows?.filter((w) =>
+    ["7d_view", "28d_view"].includes(w),
+  );
+  if (removed?.length) {
+    throw new MetaApiError({
+      message: `Meta no longer returns data for ${removed.join(", ")}. Use 1d_view, 1d_ev, 1d_click, 7d_click or 28d_click.`,
+    });
+  }
+
+  const notes: string[] = [];
+  const query: InsightsQuery = { ...raw };
+  const breakdowns = new Set(query.breakdowns ?? []);
+
+  if (breakdowns.has("platform_position") && !breakdowns.has("publisher_platform")) {
     breakdowns.add("publisher_platform");
+    notes.push("Added breakdown publisher_platform, which platform_position requires.");
   }
-  // `media_type` is incompatible with action breakdowns.
-  if (breakdowns.has("media_type") && fixed.action_breakdowns?.length) {
-    log.debug("media_type breakdown — clearing action_breakdowns");
-    fixed.action_breakdowns = undefined;
+  if (breakdowns.delete("dma")) {
+    breakdowns.add("comscore_market");
+    notes.push("Replaced breakdown dma with comscore_market; Meta removed dma.");
+  }
+  if (breakdowns.has("media_type") && query.action_breakdowns?.length) {
+    query.action_breakdowns = undefined;
+    notes.push("Dropped action_breakdowns, which can't be combined with media_type.");
   }
 
-  fixed.breakdowns = breakdowns.size > 0 ? Array.from(breakdowns) : undefined;
-  return fixed;
+  query.breakdowns = breakdowns.size > 0 ? Array.from(breakdowns) : undefined;
+  return { query, notes };
+}
+
+type ActionRow = Record<string, unknown> & { action_type: string };
+
+function isActionList(value: unknown): value is ActionRow[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((v) => typeof v?.action_type === "string")
+  );
+}
+
+function sameExceptType(a: ActionRow, b: ActionRow): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  keys.delete("action_type");
+  return [...keys].every((k) => a[k] === b[k]);
 }
 
 /**
- * True when an action entry should be filtered out in compact mode — Meta
- * returns both the platform-specific entry (`onsite_conversion.purchase`) and
- * the `omni_purchase` aggregate; for ads management the platform-specific
- * one is what the user cares about. `offsite_*` is the same story for older
- * conversion paths.
- */
-function isDuplicateOmniAction(action: unknown): boolean {
-  if (typeof action !== "object" || action === null) return false;
-  if (!("action_type" in action)) return false;
-  const type = (action as { action_type: unknown }).action_type;
-  if (typeof type !== "string") return false;
-  return type.startsWith("omni_") || type.startsWith("offsite_");
-}
-
-/**
- * Strip `omni_*` / `offsite_*` duplicates from each row's `actions` array
- * (and any sibling `*_actions` arrays Meta sometimes emits).
+ * Drop an `omni_X` entry only when an X entry carries exactly the same numbers.
+ * `offsite_conversion.*` always stays: it's the only place pixel events and
+ * custom conversions are reported individually.
  */
 function compactRows(rows: InsightsRow[]): InsightsRow[] {
-  return rows.map((row) => {
-    const out: InsightsRow = {};
-    for (const [k, v] of Object.entries(row)) {
-      if (Array.isArray(v) && (k === "actions" || k.endsWith("_actions"))) {
-        out[k] = v.filter((a) => !isDuplicateOmniAction(a));
-      } else {
-        out[k] = v;
-      }
-    }
-    return out;
-  });
+  const compactList = (list: ActionRow[]) =>
+    list.filter((entry) => {
+      if (!entry.action_type.startsWith("omni_")) return true;
+      const base = entry.action_type.slice("omni_".length);
+      return !list.some(
+        (other) =>
+          !other.action_type.startsWith("omni_") &&
+          (other.action_type === base ||
+            other.action_type.endsWith(`.${base}`) ||
+            other.action_type.endsWith(`.fb_pixel_${base}`)) &&
+          sameExceptType(entry, other),
+      );
+    });
+  return rows.map((row) =>
+    Object.fromEntries(
+      Object.entries(row).map(([k, v]) => [k, isActionList(v) ? compactList(v) : v]),
+    ),
+  );
 }
 
 function serializeQuery(
@@ -129,82 +262,140 @@ function serializeQuery(
   if (query.time_increment !== undefined) {
     params.time_increment = String(query.time_increment);
   }
-  // Default to 1d_click + 7d_click — view windows (7d_view, 28d_view) were
-  // removed across all live versions on 2026-01-12.
-  const windows = query.action_attribution_windows ?? ["1d_click", "7d_click"];
-  if (windows.length) params.action_attribution_windows = JSON.stringify(windows);
+  if (query.action_attribution_windows?.length) {
+    params.action_attribution_windows = JSON.stringify(query.action_attribution_windows);
+  }
   if (query.filtering?.length) params.filtering = JSON.stringify(query.filtering);
-  if (query.limit !== undefined) params.limit = query.limit;
-  // Note: `use_unified_attribution_setting` and `action_report_time` are
-  // intentionally NOT exposed on InsightsQuery — Meta ignores them as of
-  // 2025-06-10. If callers ever start passing them in via raw input, we
-  // strip them by simply not having a field to write them to.
   return params;
 }
 
+/** Documented "too much data" / "timed out, use async" errors. */
+const TOO_LARGE = new Set([1487534, 1504018, 1504038]);
+
 function shouldFallbackToAsync(err: unknown): boolean {
   if (!(err instanceof MetaApiError)) return false;
-  if (err.subcode === 1487504) return true;
-  const msg = err.message ?? "";
-  if (/reduce\s+the\s+amount\s+of\s+data/i.test(msg)) return true;
-  if (/please\s+query\s+asynchronously/i.test(msg)) return true;
-  if (/please\s+(reduce|narrow)/i.test(msg)) return true;
-  return false;
+  if (err.subcode !== undefined && TOO_LARGE.has(err.subcode)) return true;
+  // Older wordings, in case Meta changes subcodes again.
+  return /reduce\s+the\s+amount\s+of\s+data|query\s+asynchronously/i.test(err.message);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-interface SyncPage {
-  data?: InsightsRow[];
-  paging?: { cursors?: { after?: string }; next?: string };
+/** Follow pages until `limit` rows or the end, whichever comes first. */
+async function readRows(
+  path: string,
+  params: Record<string, string | number | undefined>,
+  limit: number,
+  after?: string,
+): Promise<{ data: InsightsRow[]; next_cursor?: string }> {
+  const data: InsightsRow[] = [];
+  let cursor = after;
+  while (true) {
+    const page = await graphPaginate<InsightsRow>(path, {
+      params: {
+        ...params,
+        limit: Math.min(limit - data.length, PAGE_SIZE),
+        after: cursor,
+      },
+    });
+    data.push(...page.data);
+    const next = page.next_cursor;
+    // A repeated cursor would loop forever.
+    if (!next || next === cursor) return { data };
+    cursor = next;
+    if (data.length >= limit) return { data, next_cursor: cursor };
+  }
 }
 
 /**
- * Run insights. Auto-falls back to async when Meta requests it.
- * Returns the full result set (paginated internally for async).
+ * Run insights, falling back to an async report when Meta requires it. `input` is
+ * checked against INSIGHTS_QUERY; anything unknown or invalid throws, naming it.
  */
 export async function runInsights(
   actId: string,
-  rawQuery: InsightsQuery,
-): Promise<{ data: InsightsRow[]; mode: "sync" | "async"; report_run_id?: string }> {
-  const query = applyBreakdownFixes(rawQuery);
+  input: Record<string, unknown>,
+): Promise<InsightsResult> {
+  const { query, notes } = prepareQuery(parseQuery(input));
   const params = serializeQuery(query);
+  const limit = query.limit ?? DEFAULT_ROW_LIMIT;
 
-  // 1. Try sync.
+  const finish = (
+    rows: { data: InsightsRow[]; next_cursor?: string },
+    mode: "sync" | "async",
+    report_run_id?: string,
+  ): InsightsResult => {
+    const optIn = (query.breakdowns ?? []).filter((b) => OPT_IN_BREAKDOWNS.includes(b));
+    if (rows.data.length === 0 && optIn.length > 0) {
+      notes.push(
+        `No rows. Breakdown ${optIn.join(", ")} returns nothing until it's enabled for this account in Ads Manager.`,
+      );
+    }
+    return {
+      ...rows,
+      data: query.compact ? compactRows(rows.data) : rows.data,
+      mode,
+      notes,
+      ...(report_run_id && { report_run_id }),
+    };
+  };
+
   try {
-    const page = await graphFetch<SyncPage>(`${actId}/insights`, { params });
-    const data = page.data ?? [];
-    return { data: query.compact ? compactRows(data) : data, mode: "sync" };
+    return finish(
+      await readRows(`${actId}/insights`, params, limit, query.after),
+      "sync",
+    );
   } catch (err) {
-    if (!shouldFallbackToAsync(err)) throw err;
-    log.info(`Insights query too large for sync — falling back to async`);
+    // A sync cursor means nothing to an async report, so don't restart silently.
+    if (query.after || !shouldFallbackToAsync(err)) throw err;
+    log.info("Insights query too large for sync — falling back to async");
   }
 
-  // 2. Async: start job.
-  const start = await graphFetch<{ report_run_id: string }>(`${actId}/insights`, {
-    method: "POST",
-    body: params as Record<string, unknown>,
-  });
-  const reportRunId = start.report_run_id;
-  if (!reportRunId) {
+  const { report_run_id } = await graphFetch<{ report_run_id?: string }>(
+    `${actId}/insights`,
+    // Repeating this at worst starts a second, unused report.
+    { method: "POST", body: params, repeatable: true },
+  );
+  if (!report_run_id) {
     throw new MetaApiError({
       message: "Async insights job did not return report_run_id",
     });
   }
+  await pollAsyncJob(report_run_id);
+  return finish(
+    await readRows(`${report_run_id}/insights`, {}, limit),
+    "async",
+    report_run_id,
+  );
+}
 
-  // 3. Poll.
-  await pollAsyncJob(reportRunId);
-
-  // 4. Drain pages.
-  const data = await drainAsyncResults(reportRunId, query.limit);
-
+/** Rows of a finished async report. */
+export async function getInsightsResults(
+  reportRunId: string,
+  opts: { limit?: number; after?: string; compact?: boolean },
+): Promise<InsightsResult> {
+  const rows = await readRows(
+    `${reportRunId}/insights`,
+    {},
+    opts.limit ?? DEFAULT_ROW_LIMIT,
+    opts.after,
+  );
   return {
-    data: query.compact ? compactRows(data) : data,
+    ...rows,
+    data: opts.compact ? compactRows(rows.data) : rows.data,
     mode: "async",
     report_run_id: reportRunId,
+    notes: [],
   };
+}
+
+/** Rows as TSV under `#` comments with the mode, the next cursor and any notes. */
+export function insightsToText({ data, ...meta }: InsightsResult): string {
+  const header = [
+    `# mode=${meta.mode}`,
+    `rows=${data.length}`,
+    meta.report_run_id && `report_run_id=${meta.report_run_id}`,
+    meta.next_cursor && `MORE ROWS AVAILABLE next_cursor=${meta.next_cursor}`,
+  ].filter(Boolean);
+  const lines = [header.join(" "), ...meta.notes.map((n) => `# note: ${n}`)];
+  return redactTokens(`${lines.join("\n")}\n${rowsToTsv(data)}`);
 }
 
 interface AsyncJobStatus {
@@ -241,7 +432,11 @@ async function pollAsyncJob(reportRunId: string): Promise<void> {
       // generic "Job Failed". The fields may be undefined on pre-v25 paths,
       // in which case we fall back to the status string.
       const userMsg =
-        status.error_user_msg ?? status.error_message ?? status.async_status;
+        status.error_user_msg ??
+        status.error_message ??
+        (status.async_status === "Job Skipped"
+          ? "the job expired; run the query again"
+          : status.async_status);
       const messagePrefix = status.error_user_title ? `${status.error_user_title}: ` : "";
       throw new MetaApiError({
         message: `Async insights ${status.async_status} (report_run_id=${reportRunId}) — ${messagePrefix}${userMsg}`,
@@ -256,27 +451,8 @@ async function pollAsyncJob(reportRunId: string): Promise<void> {
   }
 
   throw new MetaApiError({
-    message: `Async insights timeout after ${env.META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS}ms — resume with get_insights_job(${reportRunId})`,
+    message: `Async insights timeout after ${env.META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS}ms — it is still running. Check get_insights_job, then read rows with get_insights_results (report_run_id=${reportRunId})`,
   });
-}
-
-async function drainAsyncResults(
-  reportRunId: string,
-  perPageLimit: number | undefined,
-): Promise<InsightsRow[]> {
-  const limit = perPageLimit ?? 1000;
-  const results: InsightsRow[] = [];
-  let cursor: string | undefined;
-
-  for (let safety = 0; safety < 1000; safety++) {
-    const params: Record<string, string | number> = { limit };
-    if (cursor) params.after = cursor;
-    const page = await graphFetch<SyncPage>(`${reportRunId}/insights`, { params });
-    results.push(...(page.data ?? []));
-    cursor = page.paging?.next ? page.paging.cursors?.after : undefined;
-    if (!cursor) break;
-  }
-  return results;
 }
 
 /**

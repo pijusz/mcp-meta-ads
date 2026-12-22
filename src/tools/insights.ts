@@ -2,27 +2,35 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   getInsightsJobStatus,
-  type InsightsQuery,
+  getInsightsResults,
+  INSIGHTS_QUERY,
+  type InsightsResult,
+  insightsToText,
   runInsights,
 } from "@/services/insights";
 import { normalizeActId } from "@/utils/account-id";
 import { readTool } from "@/utils/register-tool";
-import { fail } from "@/utils/tool-response";
-import { rowsToTsv } from "@/utils/tsv";
+import { ACCOUNT_ID } from "@/utils/schemas";
+import { fail, ok, run } from "@/utils/tool-response";
 
-const LEVEL = z.enum(["account", "campaign", "adset", "ad"]);
+const FORMAT = z.enum(["tsv", "json"]).default("tsv");
 
-const DESCRIPTION = `Get Meta ads performance insights for an account.
-Auto-falls back to async report job when Meta says the query is too large.
+const DESCRIPTION = `Get ads performance insights for an account. Large queries switch to an async report automatically.
 
-Conventions:
-- Default fields: impressions, clicks, spend, actions.
-- Default attribution windows: 1d_click, 7d_click (7d-view + 28d-view were removed by Meta in Jan 2026).
-- 'compact: true' strips duplicate omni_*/offsite_* entries from actions[] (~60% smaller payload).
-- Output 'tsv' by default; switch to 'json' for nested rows you need to read structurally.
+- Default fields: impressions, clicks, spend, actions. For revenue add action_values and purchase_roas.
+- In actions[], pixel events appear as offsite_conversion.fb_pixel_<event>, custom conversions as offsite_conversion.custom.<id>. Rows with different action_type can describe the same conversion, so don't add them up.
+- Without action_attribution_windows, each ad set's own attribution setting applies, matching Ads Manager.
+- Breakdowns: age, gender, country, region, publisher_platform, platform_position, device_platform, comscore_market, product_id, and more.
+- action_breakdowns: action_type, action_device, action_destination, action_target_id, action_reaction, action_video_type, action_carousel_card_id, conversion_destination.
+- History: 37 months for totals; 13 months for reach or unique metrics with breakdowns.`;
 
-Common breakdowns: age, gender, country, region, publisher_platform, platform_position, device_platform, impression_device, dma.
-Common action_breakdowns: action_type, action_destination, action_target_id.`;
+function render(result: InsightsResult, format: "tsv" | "json") {
+  if (format === "json") {
+    const { data, ...meta } = result;
+    return ok({ ...meta, data });
+  }
+  return { content: [{ type: "text" as const, text: insightsToText(result) }] };
+}
 
 export function registerInsightsTools(server: McpServer): void {
   readTool(
@@ -30,105 +38,33 @@ export function registerInsightsTools(server: McpServer): void {
     "run_insights",
     DESCRIPTION,
     {
-      account_id: z.string().describe("Ad account ID, with or without 'act_' prefix."),
-      level: LEVEL.optional().describe("Aggregation level. Default: campaign."),
-      fields: z
-        .array(z.string())
-        .optional()
-        .describe(
-          "Insights fields. Default: impressions, clicks, spend, actions. Common adds: cpc, ctr, cpm, reach, frequency, video_p25_watched_actions, conversions.",
-        ),
-      breakdowns: z
-        .array(z.string())
-        .optional()
-        .describe(
-          "Row breakdowns (e.g. age, gender, publisher_platform, country). Some combinations are incompatible — the server auto-fixes the common ones.",
-        ),
-      action_breakdowns: z
-        .array(z.string())
-        .optional()
-        .describe(
-          "How to split the actions array (e.g. action_type, action_destination).",
-        ),
-      time_range: z
-        .object({
-          since: z.string().describe("YYYY-MM-DD"),
-          until: z.string().describe("YYYY-MM-DD"),
-        })
-        .optional()
-        .describe("Explicit date range. Mutually exclusive with date_preset."),
-      date_preset: z
-        .string()
-        .optional()
-        .describe(
-          "One of: today, yesterday, last_3d, last_7d, last_14d, last_28d, last_30d, last_90d, this_month, last_month, this_quarter, last_quarter, this_year, last_year, maximum.",
-        ),
-      time_increment: z
-        .union([z.string(), z.number()])
-        .optional()
-        .describe(
-          "Bucket size. Number = days (e.g. 1 = daily). Strings: 'monthly', 'all_days'.",
-        ),
-      action_attribution_windows: z
-        .array(z.string())
-        .optional()
-        .describe(
-          "Default ['1d_click','7d_click']. 7d_view / 28d_view return zeros as of Jan 2026.",
-        ),
-      filtering: z
-        .array(z.record(z.string(), z.unknown()))
-        .optional()
-        .describe(
-          "Server-side row filters, e.g. [{field:'campaign.name', operator:'CONTAIN', value:'Brand'}]",
-        ),
-      limit: z
-        .number()
-        .int()
-        .min(1)
-        .max(1000)
-        .optional()
-        .describe("Page size for results (sync) or per-page draining (async)."),
-      compact: z
-        .boolean()
-        .optional()
-        .describe(
-          "Strip omni_*/offsite_* duplicates from actions[]. Significant token savings.",
-        ),
-      format: z
-        .enum(["tsv", "json"])
-        .default("tsv")
-        .describe("Output format. TSV is dense and token-efficient."),
+      account_id: ACCOUNT_ID,
+      ...INSIGHTS_QUERY,
+      format: FORMAT,
     },
-    async (args) => {
+    async ({ account_id, format, ...query }) => {
       try {
-        const actId = normalizeActId(args.account_id);
-        const query: InsightsQuery = {
-          level: args.level,
-          fields: args.fields,
-          breakdowns: args.breakdowns,
-          action_breakdowns: args.action_breakdowns,
-          time_range: args.time_range,
-          date_preset: args.date_preset,
-          time_increment: args.time_increment,
-          action_attribution_windows: args.action_attribution_windows,
-          filtering: args.filtering,
-          limit: args.limit,
-          compact: args.compact,
-        };
-        const result = await runInsights(actId, query);
-        const text =
-          args.format === "json"
-            ? JSON.stringify(
-                {
-                  mode: result.mode,
-                  report_run_id: result.report_run_id,
-                  data: result.data,
-                },
-                null,
-                2,
-              )
-            : `# mode=${result.mode}${result.report_run_id ? ` report_run_id=${result.report_run_id}` : ""}\n${rowsToTsv(result.data)}`;
-        return { content: [{ type: "text", text }] };
+        return render(await runInsights(normalizeActId(account_id), query), format);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  readTool(
+    server,
+    "get_insights_results",
+    "Read the rows of a finished async insights report. Reports stay available for 30 days.",
+    {
+      report_run_id: z.string(),
+      limit: INSIGHTS_QUERY.limit,
+      after: INSIGHTS_QUERY.after,
+      compact: INSIGHTS_QUERY.compact,
+      format: FORMAT,
+    },
+    async ({ report_run_id, format, ...opts }) => {
+      try {
+        return render(await getInsightsResults(report_run_id, opts), format);
       } catch (err) {
         return fail(err);
       }
@@ -138,21 +74,12 @@ export function registerInsightsTools(server: McpServer): void {
   readTool(
     server,
     "get_insights_job",
-    `Inspect an async insights report job (returned by run_insights when the query falls back to async). Use the report_run_id from a prior run_insights response.`,
+    "Status of an async insights report. Once it says Job Completed, read rows with get_insights_results.",
     {
       report_run_id: z
         .string()
         .describe("Report run ID from a prior async insights call."),
     },
-    async ({ report_run_id }) => {
-      try {
-        const status = await getInsightsJobStatus(report_run_id);
-        return {
-          content: [{ type: "text", text: JSON.stringify(status, null, 2) }],
-        };
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(({ report_run_id }) => getInsightsJobStatus(report_run_id)),
   );
 }

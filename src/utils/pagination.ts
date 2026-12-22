@@ -12,8 +12,9 @@
  */
 export function parseLimit(raw: string | null | undefined): number | undefined {
   if (raw == null || raw === "") return undefined;
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n) || n < 1) {
+  const n = Number(raw);
+  // Digits only: parseInt would read "1e3" as 1.
+  if (!/^\d+$/.test(raw) || n < 1) {
     throw new Error(`Invalid limit: ${raw}`);
   }
   return n;

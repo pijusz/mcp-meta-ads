@@ -28,6 +28,10 @@ const SINGLE_FIELDS = [
   "stop_time",
   "special_ad_categories",
   "special_ad_category_country",
+  "promoted_object",
+  "advantage_state_info",
+  "is_adset_budget_sharing_enabled",
+  "issues_info",
   "created_time",
   "updated_time",
 ].join(",");

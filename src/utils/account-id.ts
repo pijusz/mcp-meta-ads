@@ -16,10 +16,3 @@ export function normalizeActId(input: string | number): string {
   }
   return `act_${stripped}`;
 }
-
-/**
- * Return just the numeric part of an account ID (no `act_` prefix).
- */
-export function actIdNumeric(input: string | number): string {
-  return normalizeActId(input).slice(4);
-}

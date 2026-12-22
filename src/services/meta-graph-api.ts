@@ -12,248 +12,338 @@ import { log } from "@/utils/logger";
 
 const BASE = "https://graph.facebook.com";
 
+/** Objects and arrays are sent as JSON. Lists Meta wants comma-separated are strings. */
+export type QueryValue = string | number | boolean | object | undefined;
+
 export interface GraphRequestOptions {
   method?: "GET" | "POST" | "DELETE";
-  params?: Record<string, string | number | boolean | string[] | undefined>;
+  params?: Record<string, QueryValue>;
   body?: Record<string, unknown>;
-  // Override default fetch timeout (ms)
+  /** Multipart body. Built per attempt, because a consumed body can't be re-sent. */
+  form?: () => FormData | Promise<FormData>;
+  /** Fetch timeout in ms, covering the response body as well as the headers. */
   timeout?: number;
-  // Override default retry count
+  /** Maximum number of retries. */
   retries?: number;
+  /**
+   * Set when repeating this POST has the same effect as sending it once (e.g. an
+   * update that assigns absolute values). GET, DELETE and the creates that
+   * support Meta's idempotency header are always treated as repeatable.
+   */
+  repeatable?: boolean;
+  /** Reuse a key from an earlier failed create so Meta returns the original result. */
+  idempotencyKey?: string;
+  /** Use this token instead of the System User token (Page endpoints). */
+  accessToken?: string;
 }
 
-interface UsageHeader {
-  call_count?: number;
-  total_cputime?: number;
-  total_time?: number;
-}
-
-interface BusinessUsageHeader {
-  [accountId: string]: UsageHeader[];
-}
-
-function sleep(ms: number): Promise<void> {
+export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function buildUrl(path: string, params?: GraphRequestOptions["params"]): string {
+function buildUrl(path: string, opts: GraphRequestOptions): string {
   const env = getEnv();
   // Path may or may not include a version prefix; normalize.
   const cleanedPath = path.replace(/^\/+/, "");
-  const hasVersion = /^v\d+\.\d+\//.test(cleanedPath);
-  const versioned = hasVersion
+  const versioned = /^v\d+\.\d+\//.test(cleanedPath)
     ? cleanedPath
     : `${env.META_GRAPH_API_VERSION}/${cleanedPath}`;
   const url = new URL(`${BASE}/${versioned}`);
 
-  if (params) {
-    for (const [key, value] of Object.entries(params)) {
-      if (value === undefined || value === null) continue;
-      if (Array.isArray(value)) {
-        url.searchParams.set(key, value.join(","));
-      } else {
-        url.searchParams.set(key, String(value));
-      }
-    }
+  for (const [key, value] of Object.entries(opts.params ?? {})) {
+    if (value === undefined || value === null) continue;
+    url.searchParams.set(
+      key,
+      typeof value === "object" ? JSON.stringify(value) : String(value),
+    );
   }
 
-  // Append appsecret_proof if app secret is configured.
-  const proof = getAppSecretProof();
-  if (proof) {
-    url.searchParams.set("appsecret_proof", proof);
-  }
+  // The proof must be derived from whichever token authorizes the call.
+  const proof = getAppSecretProof(opts.accessToken);
+  if (proof) url.searchParams.set("appsecret_proof", proof);
 
   return url.toString();
 }
 
-function parseUsageHeader<T>(headerValue: string | null): T | null {
-  if (!headerValue) return null;
+// ─── Idempotency ─────────────────────────────────────────────────────────────
+
+const IDEMPOTENT_CREATE =
+  /^\/*(?:v\d+\.\d+\/)?act_\d+\/(?:campaigns|adsets|ads|adcreatives)\/?$/;
+
+/**
+ * Meta honours `X-Client-Idempotent-Key` only on these four create edges. It
+ * must not be sent on validate_only requests.
+ */
+export function supportsIdempotencyKey(
+  path: string,
+  method: string,
+  body?: Record<string, unknown>,
+): boolean {
+  if (method !== "POST" || !IDEMPOTENT_CREATE.test(path)) return false;
+  return !JSON.stringify(body?.execution_options ?? "").includes("validate_only");
+}
+
+// ─── Rate limits ─────────────────────────────────────────────────────────────
+
+type UsageRecord = Record<string, unknown>;
+
+function parseHeader(headers: Headers, name: string): UsageRecord | null {
+  const raw = headers.get(name);
+  if (!raw) return null;
   try {
-    return JSON.parse(headerValue) as T;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as UsageRecord) : null;
   } catch {
     return null;
   }
 }
 
-function maxUsagePercent(usage: UsageHeader | UsageHeader[] | undefined | null): number {
-  if (!usage) return 0;
-  const list = Array.isArray(usage) ? usage : [usage];
+/** Every usage record on a response, flattening the per-business lists. */
+function usageRecords(headers: Headers): UsageRecord[] {
+  const records: UsageRecord[] = [];
+  for (const name of [
+    "x-app-usage",
+    "x-ad-account-usage",
+    "x-fb-ads-insights-throttle",
+  ]) {
+    const record = parseHeader(headers, name);
+    if (record) records.push(record);
+  }
+  const business = parseHeader(headers, "x-business-use-case-usage");
+  for (const list of Object.values(business ?? {})) {
+    if (Array.isArray(list)) records.push(...(list as UsageRecord[]));
+  }
+  return records;
+}
+
+const PERCENT_KEYS = [
+  "call_count",
+  "total_cputime",
+  "total_time",
+  "acc_id_util_pct",
+  "app_id_util_pct",
+];
+
+/** Highest usage percentage reported by any rate-limit header. */
+export function usagePercent(headers: Headers): number {
   let max = 0;
-  for (const u of list) {
-    max = Math.max(max, u.call_count ?? 0, u.total_cputime ?? 0, u.total_time ?? 0);
+  for (const record of usageRecords(headers)) {
+    for (const key of PERCENT_KEYS) max = Math.max(max, Number(record[key]) || 0);
   }
   return max;
 }
 
 /**
- * Inspect rate-limit headers; if any counter exceeds the threshold,
- * insert a jittered sleep to slow down the next call.
+ * How long Meta says to wait, in ms, or undefined when it doesn't say.
+ * Units differ: estimated_time_to_regain_access is minutes, reset_time_duration
+ * and Retry-After are seconds.
  */
-async function maybeProactiveBackoff(headers: Headers): Promise<void> {
-  const env = getEnv();
-  const threshold = env.META_ADS_RATE_LIMIT_THRESHOLD;
-
-  const appUsage = parseUsageHeader<UsageHeader>(headers.get("x-app-usage"));
-  const adAccountUsage = parseUsageHeader<UsageHeader>(headers.get("x-ad-account-usage"));
-  const businessUsage = parseUsageHeader<BusinessUsageHeader>(
-    headers.get("x-business-use-case-usage"),
-  );
-
-  let max = Math.max(maxUsagePercent(appUsage), maxUsagePercent(adAccountUsage));
-  if (businessUsage) {
-    for (const list of Object.values(businessUsage)) {
-      max = Math.max(max, maxUsagePercent(list));
+export function regainAccessMs(headers: Headers): number | undefined {
+  let ms = (Number(headers.get("retry-after")) || 0) * 1000;
+  for (const r of usageRecords(headers)) {
+    ms = Math.max(ms, (Number(r.estimated_time_to_regain_access) || 0) * 60_000);
+    // Always present, so it only means "blocked" once usage is exhausted.
+    if ((Number(r.acc_id_util_pct) || 0) >= 100) {
+      ms = Math.max(ms, (Number(r.reset_time_duration) || 0) * 1000);
     }
   }
-
-  if (max >= threshold) {
-    // Scale sleep by how far over the threshold we are.
-    const overage = max - threshold;
-    const ms = 250 + overage * 50 + Math.floor(Math.random() * 250);
-    log.warn(`Meta usage at ${max}% — proactive backoff ${ms}ms`);
-    await sleep(ms);
-  }
+  return ms > 0 ? ms : undefined;
 }
 
-// Throttle / transient codes worth retrying. Includes Business Use Case
-// rate limit codes (80000–80004) — see docs/RESEARCH.md §2.3.
-// Note: 1487504 ("insights query too large") is intentionally NOT retried —
-// it's a signal to fall back to async insights, handled in services/insights.ts.
-const RETRYABLE_CODES = new Set([1, 2, 4, 17, 32, 613, 80000, 80001, 80002, 80004]);
-const RETRYABLE_SUBCODES = new Set([2446079]);
+async function maybeProactiveBackoff(headers: Headers): Promise<void> {
+  const threshold = getEnv().META_ADS_RATE_LIMIT_THRESHOLD;
+  const usage = usagePercent(headers);
+  if (usage < threshold) return;
+  const ms = 250 + Math.min(usage - threshold, 100) * 50 + Math.random() * 250;
+  log.warn(`Meta usage at ${usage}% — proactive backoff ${Math.round(ms)}ms`);
+  await sleep(ms);
+}
 
-function shouldRetry(status: number, err?: MetaApiError): boolean {
-  if (status === 429 || status >= 500) return true;
-  if (err?.code != null && RETRYABLE_CODES.has(err.code)) return true;
-  if (err?.subcode != null && RETRYABLE_SUBCODES.has(err.subcode)) return true;
-  return false;
+// ─── Retry policy ────────────────────────────────────────────────────────────
+
+/** Rejected before execution, so any method can be retried after waiting. */
+const THROTTLE_CODES = new Set([
+  4, 17, 32, 341, 613, 80000, 80001, 80002, 80003, 80004, 80005, 80006, 80008, 80009,
+  80014,
+]);
+
+/** Limits that take an hour or more to clear, and errors that never clear. */
+const NEVER_RETRY = new Set([
+  "613:1487632", // ad set budget changed too often this hour
+  "613:1487225", // ad creation limit
+  "17:1885172", // spend limit changed too often today
+  "2:1504038", // insights too large for sync; handled by the async fallback
+  "2:1504041", // invalid insights breakdowns
+  "2:1504042", // invalid custom metrics
+]);
+
+type RetryKind = "throttle" | "transient" | "none";
+
+export function classifyError(err: MetaApiError): RetryKind {
+  if (NEVER_RETRY.has(`${err.code}:${err.subcode}`)) return "none";
+  if (err.status === 429 || THROTTLE_CODES.has(err.code ?? -1)) return "throttle";
+  if (
+    err.isTransient ||
+    (err.status ?? 0) >= 500 ||
+    err.code === 1 ||
+    err.code === 2 ||
+    err.isNetwork
+  ) {
+    return "transient";
+  }
+  return "none";
 }
 
 /**
- * Parse a successful Graph response. Most endpoints return JSON; some (video
- * upload status, raw text health probes) return plain text. The content-type
- * header is the only reliable signal, since `res.json()` would throw on text.
+ * Longest single wait. MCP clients commonly time a tool call out after about a
+ * minute, so past this it's more useful to report the wait than to sit in it.
  */
-async function parseSuccessBody<T>(res: Response): Promise<T> {
-  const ct = res.headers.get("content-type") ?? "";
-  if (ct.includes("application/json")) {
-    return (await res.json()) as T;
-  }
-  return (await res.text()) as unknown as T;
+const MAX_WAIT_MS = 30_000;
+
+function retryDelayMs(attempt: number): number {
+  return 1000 * 2 ** attempt + Math.floor(Math.random() * 500);
 }
 
-/**
- * Read the error body off a non-OK Response. JSON first, falling back to text
- * if Meta returned something weird (rare; mostly happens on 5xx from infra in
- * front of Meta — e.g. CDN errors). Returns whatever it can; the caller is
- * responsible for translating to MetaApiError via parseGraphError.
- */
-async function readErrorBody(res: Response): Promise<unknown> {
+// ─── Response parsing ────────────────────────────────────────────────────────
+
+async function readBody(res: Response): Promise<unknown> {
+  const text = await res.text();
+  const isJson = (res.headers.get("content-type") ?? "").includes("json");
+  if (!isJson && !/^\s*[{[]/.test(text)) return text;
   try {
-    return await res.json();
+    return JSON.parse(text);
   } catch {
-    return await res.text().catch(() => null);
+    return text;
   }
 }
 
 /**
- * Auth errors mean cached identity / accounts / etc. derived from this token
- * are no longer trustworthy. Wipe them so the next call re-validates.
- * 401 = token invalid; 403 = token lost permission for this specific resource
- * (the rest of the token's scope may still be fine, but stale cache is worse
- * than a re-fetch).
+ * 401/403 mean identity and account data derived from this token may be stale.
  */
 function invalidateTokenCachesOnAuthError(status: number): void {
   if (status !== 401 && status !== 403) return;
-  const env = getEnv();
-  const removed = cacheInvalidatePrefix(tokenPrefix(env.META_ADS_ACCESS_TOKEN));
+  const removed = cacheInvalidatePrefix(tokenPrefix(getEnv().META_ADS_ACCESS_TOKEN));
   if (removed > 0) {
     log.warn(`Meta API ${status} — invalidated ${removed} cached entries for this token`);
   }
 }
 
-/**
- * Exponential backoff with jitter: 1s * 2^attempt + [0..500)ms.
- */
-function retryDelayMs(attempt: number): number {
-  return 1000 * 2 ** attempt + Math.floor(Math.random() * 500);
+async function attemptOnce<T>(
+  url: string,
+  init: RequestInit,
+  timeout: number,
+): Promise<{ data: T; headers: Headers }> {
+  const controller = new AbortController();
+  // Stays armed until the body is read: headers can arrive and the body stall.
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    const body = await readBody(res);
+    if (res.ok) return { data: body as T, headers: res.headers };
+    invalidateTokenCachesOnAuthError(res.status);
+    const err = parseGraphError(res.status, body);
+    err.retryAfterMs = regainAccessMs(res.headers);
+    throw err;
+  } catch (err) {
+    if (err instanceof MetaApiError) throw err;
+    const reason = controller.signal.aborted
+      ? `timed out after ${timeout}ms`
+      : ((err as Error).message ?? String(err));
+    throw new MetaApiError({ message: `Network error: ${reason}`, isNetwork: true });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
- * Central Graph API fetch with retries + rate-limit awareness.
+ * Central Graph API fetch: auth, typed errors, rate-limit awareness, retries.
  *
- * - Adds Authorization + appsecret_proof.
- * - Parses error envelope into a typed MetaApiError on failure.
- * - Retries on 429 / 5xx / code 1,2,4,17,32,613,80000-80004 with exp backoff + jitter.
- * - Reads X-App-Usage / X-Ad-Account-Usage / X-Business-Use-Case-Usage; backs off proactively.
- * - Invalidates token-scoped caches on 401/403.
+ * Retry rules:
+ *   - Throttled requests never ran, so any method is retried once the wait is
+ *     over, provided that wait is short.
+ *   - After a timeout, network failure or 5xx the request may have succeeded.
+ *     Only repeatable requests are re-sent; the rest fail with
+ *     `outcome_unknown` so the caller checks before creating a duplicate.
  */
 export async function graphFetch<T>(
   path: string,
   opts: GraphRequestOptions = {},
 ): Promise<T> {
-  if (typeof fetch !== "function") {
-    throw new Error("Global fetch is unavailable. Use Node 18+ or Bun.");
-  }
+  const { method = "GET", body, form, timeout = 30_000, retries = 3 } = opts;
+  const url = buildUrl(path, opts);
 
-  const { method = "GET", params, body, timeout = 30_000, retries = 3 } = opts;
-  const url = buildUrl(path, params);
-  const init: RequestInit = { method, headers: getAuthHeaders() };
-  if (body !== undefined) init.body = JSON.stringify(body);
+  const headers = getAuthHeaders(opts.accessToken);
+  // fetch sets the multipart boundary itself.
+  if (form) delete headers["Content-Type"];
 
-  let lastError: MetaApiError | undefined;
+  // One key for the whole call: every attempt has to carry the same one.
+  const idempotencyKey = supportsIdempotencyKey(path, method, body)
+    ? (opts.idempotencyKey ?? crypto.randomUUID())
+    : undefined;
+  if (idempotencyKey) headers["X-Client-Idempotent-Key"] = idempotencyKey;
 
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
+  const repeatable =
+    method !== "POST" || idempotencyKey !== undefined || opts.repeatable === true;
+
+  for (let attempt = 0; ; attempt++) {
+    const init: RequestInit = { method, headers };
+    if (form) init.body = await form();
+    else if (body !== undefined) init.body = JSON.stringify(body);
 
     try {
-      const res = await fetch(url, { ...init, signal: controller.signal });
-      clearTimeout(timer);
+      const res = await attemptOnce<T>(url, init, timeout);
       await maybeProactiveBackoff(res.headers);
-
-      if (res.ok) {
-        return await parseSuccessBody<T>(res);
-      }
-
-      const err = parseGraphError(res.status, await readErrorBody(res));
-      lastError = err;
-      invalidateTokenCachesOnAuthError(res.status);
-
-      if (attempt < retries && shouldRetry(res.status, err)) {
-        const delay = retryDelayMs(attempt);
-        log.warn(
-          `Meta API ${res.status} code=${err.code ?? "-"} subcode=${err.subcode ?? "-"} — retrying in ${delay}ms (attempt ${attempt + 1}/${retries})`,
-        );
-        await sleep(delay);
-        continue;
-      }
-
-      throw err;
+      return res.data;
     } catch (err) {
-      clearTimeout(timer);
-      if (err instanceof MetaApiError) {
-        if (attempt < retries && shouldRetry(err.status ?? 0, err)) {
-          await sleep(retryDelayMs(attempt));
-          continue;
+      if (!(err instanceof MetaApiError)) throw err;
+      const kind = classifyError(err);
+      const mayHaveRun = kind === "transient" && method !== "GET";
+      const delay = Math.max(err.retryAfterMs ?? 0, retryDelayMs(attempt));
+      const canRetry =
+        attempt < retries &&
+        delay <= MAX_WAIT_MS &&
+        (kind === "throttle" || (kind === "transient" && repeatable));
+
+      if (!canRetry) {
+        if (mayHaveRun) {
+          err.outcomeUnknown = true;
+          err.idempotencyKey = idempotencyKey;
         }
         throw err;
       }
-      // Network / abort / unknown error.
-      const reason = (err as Error).message ?? String(err);
-      if (attempt < retries) {
-        const delay = retryDelayMs(attempt);
-        log.warn(
-          `Fetch error — retrying in ${delay}ms (attempt ${attempt + 1}/${retries}): ${reason}`,
-        );
-        await sleep(delay);
-        continue;
-      }
-      throw new MetaApiError({ message: `Network error: ${reason}` });
+      log.warn(
+        `${err.message} (code=${err.code ?? "-"} subcode=${err.subcode ?? "-"}) — retrying in ${delay}ms (attempt ${attempt + 1}/${retries})`,
+      );
+      await sleep(delay);
     }
   }
+}
 
-  throw lastError ?? new MetaApiError({ message: "Graph API request failed" });
+/**
+ * Page endpoints (lead forms, Page and post insights) need a Page access token.
+ * A System User with a role on the Page can read one from the Page object.
+ */
+export async function getPageAccessToken(pageId: string): Promise<string> {
+  const key = tokenKey(getEnv().META_ADS_ACCESS_TOKEN, `page-token:${pageId}`);
+  const hit = cacheGet<string>(key);
+  if (hit !== undefined) return hit;
+  const res = await graphFetch<{ access_token?: string }>(pageId, {
+    params: { fields: "access_token" },
+  });
+  if (!res.access_token) {
+    throw new MetaApiError({
+      message: `No Page access token returned for ${pageId}. Assign the Page to the System User in Business Settings and grant the token pages_show_list plus the Page permission this call needs.`,
+    });
+  }
+  cacheSet(key, res.access_token, 60 * 60 * 1000);
+  return res.access_token;
+}
+
+/** The Page's token when a tool got a `page_id`, else the default System User token. */
+export async function optionalPageToken(
+  pageId: string | undefined,
+): Promise<string | undefined> {
+  return pageId ? getPageAccessToken(pageId) : undefined;
 }
 
 /**

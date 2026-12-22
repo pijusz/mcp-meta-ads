@@ -53,13 +53,6 @@ export function cacheSet<T>(key: string, value: T, ttlMs: number): void {
 }
 
 /**
- * Invalidate one key. Returns true if something was removed.
- */
-export function cacheInvalidate(key: string): boolean {
-  return cache.delete(key);
-}
-
-/**
  * Invalidate every key starting with a given prefix.
  * Used when a token-scoped event (auth failure, explicit rotation) should
  * blow away all derived caches for that token.
@@ -89,20 +82,6 @@ export async function cached<T>(
   const value = await compute();
   cacheSet(key, value, ttlMs);
   return value;
-}
-
-/**
- * Clear the entire cache. Test-only utility.
- */
-export function cacheClear(): void {
-  cache.clear();
-}
-
-/**
- * Inspect cache size. Test-only utility.
- */
-export function cacheSize(): number {
-  return cache.size;
 }
 
 /**

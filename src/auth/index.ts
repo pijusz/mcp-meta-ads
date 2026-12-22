@@ -8,10 +8,10 @@ import { cacheGet, cacheSet, tokenKey } from "@/services/cache";
  * Auth model: a Business Manager System User access token in `META_ADS_ACCESS_TOKEN`.
  * Tokens are long-lived; expire only if revoked or the System User is removed.
  */
-export function getAuthHeaders(): Record<string, string> {
-  const env = getEnv();
+export function getAuthHeaders(accessToken?: string): Record<string, string> {
+  const token = accessToken ?? getEnv().META_ADS_ACCESS_TOKEN;
   return {
-    Authorization: `Bearer ${env.META_ADS_ACCESS_TOKEN}`,
+    Authorization: `Bearer ${token}`,
     "Content-Type": "application/json",
   };
 }
@@ -26,15 +26,14 @@ export function getAuthHeaders(): Record<string, string> {
  *
  * Reference: https://developers.facebook.com/docs/graph-api/security
  */
-export function getAppSecretProof(): string | null {
+export function getAppSecretProof(accessToken?: string): string | null {
   const env = getEnv();
   if (!env.META_ADS_APP_SECRET) return null;
-  const key = tokenKey(env.META_ADS_ACCESS_TOKEN, "appsecret_proof");
+  const token = accessToken ?? env.META_ADS_ACCESS_TOKEN;
+  const key = tokenKey(token, "appsecret_proof");
   const cached = cacheGet<string>(key);
   if (cached !== undefined) return cached;
-  const proof = createHmac("sha256", env.META_ADS_APP_SECRET)
-    .update(env.META_ADS_ACCESS_TOKEN)
-    .digest("hex");
+  const proof = createHmac("sha256", env.META_ADS_APP_SECRET).update(token).digest("hex");
   cacheSet(key, proof, Number.POSITIVE_INFINITY);
   return proof;
 }
