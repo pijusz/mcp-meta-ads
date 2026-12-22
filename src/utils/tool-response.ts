@@ -9,6 +9,18 @@ import { errorPayload, MetaApiError } from "@/utils/errors";
  */
 
 /**
+ * Remove access tokens from serialized JSON: `access_token` values, tokens in
+ * paging URLs, and anything else shaped like a Meta token (field aliases, error
+ * messages, nested batch bodies).
+ */
+export function redactTokens(json: string): string {
+  return json
+    .replace(/(access_token\\*"\s*:\s*\\*")[^"\\]+/gi, "$1[REDACTED]")
+    .replace(/(access_token(?:=|%3D))[^&"\\\s]+/gi, "$1[REDACTED]")
+    .replace(/\bEAA[A-Za-z0-9]{30,}/g, "[REDACTED]");
+}
+
+/**
  * Success response. JSON-stringifies the payload (pretty-printed) into a
  * single text content block, matching the MCP tool response shape.
  *
@@ -18,7 +30,9 @@ import { errorPayload, MetaApiError } from "@/utils/errors";
  */
 export function ok(payload: unknown) {
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+    content: [
+      { type: "text" as const, text: redactTokens(JSON.stringify(payload, null, 2)) },
+    ],
   };
 }
 
@@ -26,7 +40,10 @@ export function ok(payload: unknown) {
 export function fail(err: unknown) {
   return {
     content: [
-      { type: "text" as const, text: JSON.stringify(errorPayload(err), null, 2) },
+      {
+        type: "text" as const,
+        text: redactTokens(JSON.stringify(errorPayload(err), null, 2)),
+      },
     ],
     isError: true as const,
   };

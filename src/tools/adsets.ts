@@ -247,7 +247,7 @@ promoted_object by use case:
 - Website sales or leads: { pixel_id, custom_event_type: 'PURCHASE' | 'LEAD' | ... }, goal OFFSITE_CONVERSIONS (or VALUE).
 - Custom pixel event: { pixel_id, custom_event_type: 'OTHER', custom_event_str: 'MyEvent' }.
 - Custom conversion: { pixel_id, custom_conversion_id }.
-- Catalog: { product_set_id, custom_event_type: 'PURCHASE' }.
+- Catalog: { product_set_id, custom_event_type: 'PURCHASE' }. To retarget product viewers, add product_audience_specs to targeting.
 - Instant form leads: { page_id }, destination_type ON_AD, goal LEAD_GENERATION or QUALITY_LEAD.
 - Messaging: { page_id }, destination_type WHATSAPP / MESSENGER / INSTAGRAM_DIRECT, goal CONVERSATIONS.
 - App: { application_id, object_store_url }; for in-app events add custom_event_type.

@@ -7,6 +7,7 @@ import { getEnv } from "@/config/env";
 import { errorContents } from "@/resources/_helpers";
 import { cached, tokenKey } from "@/services/cache";
 import { graphPaginate, validateToken } from "@/services/meta-graph-api";
+import { redactTokens } from "@/utils/tool-response";
 
 const ACCOUNTS_TTL_MS = 5 * 60 * 1000; // 5 min — accounts list rarely changes
 
@@ -15,6 +16,7 @@ interface AdAccount {
   account_id?: string;
   name?: string;
   account_status?: number;
+  disable_reason?: number;
   currency?: string;
   timezone_name?: string;
   business?: { id: string; name?: string };
@@ -25,6 +27,7 @@ const ACCOUNT_FIELDS = [
   "account_id",
   "name",
   "account_status",
+  "disable_reason",
   "currency",
   "timezone_name",
   "business",
@@ -104,7 +107,8 @@ export function registerAccountResources(server: McpServer): void {
           {
             uri: uri.href,
             mimeType: "application/json",
-            text: JSON.stringify(body, null, 2),
+            // `fields` is caller-controlled and could reach a Page's token.
+            text: redactTokens(JSON.stringify(body, null, 2)),
           },
         ],
       };
@@ -121,7 +125,7 @@ export function registerAccountResources(server: McpServer): void {
   );
   server.registerResource(
     "accounts-query",
-    new ResourceTemplate("meta-ads://accounts{query}", { list: undefined }),
+    new ResourceTemplate("meta-ads://accounts?{+query}", { list: undefined }),
     accountMetadata,
     readAccounts,
   );

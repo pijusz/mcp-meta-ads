@@ -8,7 +8,7 @@ const HINTS: Record<string, string> = {
   // code only
   "1": "API unknown error — usually transient; retry once.",
   "2": "API service error — usually transient; retry once.",
-  "3": "Meta App lacks a required capability for this endpoint. Common causes: (a) the App backing the System User token is in Development mode — switch it to Live in App Dashboard, or (b) the App is missing a permission like `ads_management`. For `upload_image` specifically, URL-fetch requires extra capability; use a local file path instead.",
+  "3": "Meta App lacks a required capability for this endpoint. Common causes: (a) the App backing the System User token is in Development mode — switch it to Live in App Dashboard, or (b) the App is missing a permission like `ads_management`.",
   "4": "Application request limit reached — backing off.",
   "10": "Permission denied — check System User permissions on this account.",
   "17": "User request limit reached for this account.",

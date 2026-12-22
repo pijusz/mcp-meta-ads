@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { graphFetch } from "@/services/meta-graph-api";
-import { hashRow } from "@/services/pii";
+import { buildAudienceBody, buildUserUpload } from "@/tools/audiences";
 import {
   createRegistry,
   getTestAccountId,
@@ -27,40 +27,32 @@ describe.skipIf(!liveBusinessAttachedTestsEnabled())(
       // 1. Create the audience shell
       const created = await graphFetch<{ id: string }>(`${actId}/customaudiences`, {
         method: "POST",
-        body: {
+        body: buildAudienceBody({
           name,
-          subtype: "CUSTOM",
           description: "MCP integration test — auto-deleted on cleanup",
-          customer_file_source: "USER_PROVIDED_ONLY",
-        },
+        }),
       });
       expect(created.id).toMatch(/^\d+$/);
       registry.trackAudience(created.id);
 
       // 2. Add fake test users (never real PII; we generate values that
       //    hash deterministically but match no real person).
-      const schema = ["EMAIL"];
       const testEmails = [
         "mcp-test-user-1@example.invalid",
         "mcp-test-user-2@example.invalid",
         "mcp-test-user-3@example.invalid",
       ];
-      const hashed = testEmails.map((email) => hashRow(schema, [email]));
+      const { body } = buildUserUpload({
+        emails: testEmails,
+        estimated_num_total: testEmails.length,
+      });
       const addRes = await graphFetch<{
         num_received?: number;
         num_invalid_entries?: number;
         session_id?: number;
       }>(`${created.id}/users`, {
         method: "POST",
-        body: {
-          payload: { schema, data: hashed },
-          session: {
-            session_id: Date.now(),
-            batch_seq: 1,
-            last_batch_flag: true,
-            estimated_num_total: testEmails.length,
-          },
-        },
+        body,
       });
       // Meta returns num_received counting valid rows.
       // The actual audience size update is async (can take minutes to
@@ -76,17 +68,45 @@ describe.skipIf(!liveBusinessAttachedTestsEnabled())(
       expect(del.success ?? true).toBe(true);
     }, 30_000);
 
+    test("website audience — no subtype, stringified rule", async () => {
+      const pixelId = process.env.META_ADS_TEST_PIXEL_ID;
+      if (!pixelId) return;
+      const created = await graphFetch<{ id: string }>(
+        `${getTestAccountId()}/customaudiences`,
+        {
+          method: "POST",
+          body: buildAudienceBody({
+            name: testName("audience-website"),
+            prefill: false,
+            rule: {
+              inclusions: {
+                operator: "or",
+                rules: [
+                  {
+                    event_sources: [{ type: "pixel", id: pixelId }],
+                    retention_seconds: 30 * 86_400,
+                    filter: {
+                      operator: "and",
+                      filters: [{ field: "event", operator: "=", value: "Purchase" }],
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        },
+      );
+      registry.trackAudience(created.id);
+      expect(created.id).toMatch(/^\d+$/);
+    }, 30_000);
+
     test("audience update — rename takes effect", async () => {
       const actId = getTestAccountId();
       const name = testName("audience-update");
 
       const created = await graphFetch<{ id: string }>(`${actId}/customaudiences`, {
         method: "POST",
-        body: {
-          name,
-          subtype: "CUSTOM",
-          customer_file_source: "USER_PROVIDED_ONLY",
-        },
+        body: buildAudienceBody({ name }),
       });
       registry.trackAudience(created.id);
 

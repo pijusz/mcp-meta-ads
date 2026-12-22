@@ -100,3 +100,11 @@ describe("create_adset", () => {
     expect(sent).toHaveLength(0);
   });
 });
+
+test("a misspelled setting is an error, not a silent no-op", async () => {
+  const sent = mockGraph(() => json({ id: "9" }));
+  const out = await callTool("create_campaign", { ...campaign, dailybudget: 500 });
+  expect(out.isError).toBe(true);
+  expect(out.text).toContain("dailybudget");
+  expect(sent).toHaveLength(0);
+});

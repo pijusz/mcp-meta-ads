@@ -8,6 +8,7 @@ const LIST_FIELDS = [
   "campaign_id",
   "status",
   "effective_status",
+  "issues_info",
   "created_time",
   "updated_time",
 ].join(",");

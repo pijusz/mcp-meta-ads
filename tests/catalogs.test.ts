@@ -1,126 +1,263 @@
-import { describe, expect, test } from "bun:test";
-import { prepareItemsBatch } from "@/tools/catalogs";
+import { afterEach, describe, expect, test } from "bun:test";
+
+process.env.META_ADS_ENV_FILE = "/tmp/mcp-meta-ads-test-no-such-file.env";
+process.env.META_ADS_ACCESS_TOKEN = "test-token";
+
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import {
+  assertSchedule,
+  dpaCreativeBody,
+  prepareItemsBatch,
+  registerCatalogTools,
+  summarizeItemsBatch,
+} from "@/tools/catalogs";
+
+const originalFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
+
+async function callTool(
+  name: string,
+  args: Record<string, unknown>,
+  reply: (url: URL) => unknown,
+) {
+  const calls: Array<{ url: URL; body: any }> = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    const { body } = init;
+    calls.push({
+      url: new URL(url),
+      body: typeof body === "string" ? JSON.parse(body) : body,
+    });
+    return Response.json(reply(new URL(url)));
+  }) as unknown as typeof fetch;
+  const server = new McpServer({ name: "test", version: "0" });
+  registerCatalogTools(server);
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "0" });
+  await Promise.all([server.connect(b), client.connect(a)]);
+  const res: any = await client.callTool({ name, arguments: args });
+  await client.close();
+  return { calls, text: res.content[0].text as string, isError: res.isError === true };
+}
 
 describe("prepareItemsBatch — local validation before sending to /items_batch", () => {
-  test("packs minimal CREATE request into the wire shape", () => {
-    const { body, bodySize } = prepareItemsBatch({
-      requests: [
-        {
-          method: "CREATE",
-          data: {
-            retailer_id: "SKU-1",
-            name: "Test Product",
-            availability: "in stock",
-            condition: "new",
-            price: "9.99 USD",
-            link: "https://example.com/p/1",
-            image_url: "https://example.com/p/1.jpg",
-          },
-        },
-      ],
-    });
-    expect(body.allow_upsert).toBe(false);
-    expect(body.item_type).toBe("PRODUCT_ITEM");
-    expect((body.requests as unknown[]).length).toBe(1);
-    expect(bodySize).toBeGreaterThan(0);
-  });
-
-  test("preserves allow_upsert when caller sets it", () => {
-    const { body } = prepareItemsBatch({
-      requests: [{ method: "UPDATE", data: { retailer_id: "SKU-2", price: "5.00 USD" } }],
+  test("defaults to upsert and PRODUCT_ITEM", () => {
+    const requests = [{ method: "CREATE", data: { id: "SKU-1", title: "Shirt" } }];
+    expect(prepareItemsBatch({ requests }).body).toEqual({
+      requests,
       allow_upsert: true,
+      item_type: "PRODUCT_ITEM",
     });
-    expect(body.allow_upsert).toBe(true);
   });
 
-  test("preserves item_type override", () => {
+  test("keeps explicit allow_upsert and item_type", () => {
     const { body } = prepareItemsBatch({
-      requests: [{ method: "CREATE", data: { retailer_id: "ROOM-1" } }],
+      requests: [{ method: "UPDATE", data: { hotel_id: "H", name: "Hotel" } }],
+      allow_upsert: false,
       item_type: "HOTEL",
     });
-    expect(body.item_type).toBe("HOTEL");
+    expect(body).toMatchObject({ allow_upsert: false, item_type: "HOTEL" });
   });
 
-  test("measures body size as UTF-8 bytes, not JS string length", () => {
-    const { body, bodySize } = prepareItemsBatch({
-      requests: [{ method: "CREATE", data: { retailer_id: "SKU-emoji", name: "😀" } }],
-    });
-    expect(bodySize).toBe(Buffer.byteLength(JSON.stringify(body), "utf8"));
-    expect(bodySize).toBeGreaterThan(JSON.stringify(body).length);
+  test("names the replacement for field names Meta would ignore", () => {
+    expect(() =>
+      prepareItemsBatch({
+        requests: [{ method: "CREATE", data: { retailer_id: "1", image_url: "u" } }],
+      }),
+    ).toThrow("requests[0]: rename retailer_id → id, image_url → image_link");
   });
 
-  test("throws on empty requests", () => {
+  test("requires an id on every product", () => {
+    expect(() =>
+      prepareItemsBatch({
+        requests: [
+          { method: "DELETE", data: { id: "1" } },
+          { method: "UPDATE", data: { price: "5.00 USD" } },
+        ],
+      }),
+    ).toThrow(/requests\[1\].*id/);
+  });
+
+  test("enforces the row cap at exactly 5000", () => {
+    const rows = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ method: "DELETE", data: { id: `${i}` } }));
     expect(() => prepareItemsBatch({ requests: [] })).toThrow(/cannot be empty/);
-  });
-
-  test("throws above the 5000-row Meta cap", () => {
-    const requests = Array.from({ length: 5_001 }, (_, i) => ({
-      method: "CREATE",
-      data: { retailer_id: `SKU-${i}` },
-    }));
-    expect(() => prepareItemsBatch({ requests })).toThrow(
+    expect(() => prepareItemsBatch({ requests: rows(5_000) })).not.toThrow();
+    expect(() => prepareItemsBatch({ requests: rows(5_001) })).toThrow(
       /exceeds the 5000-per-batch cap/,
     );
   });
 
-  test("accepts exactly 5000 rows (at the cap)", () => {
-    const requests = Array.from({ length: 5_000 }, (_, i) => ({
-      method: "CREATE",
-      data: { retailer_id: `SKU-${i}` },
-    }));
-    const { body } = prepareItemsBatch({ requests });
-    expect((body.requests as unknown[]).length).toBe(5_000);
+  test("measures the 28 MB cap in UTF-8 bytes, not string length", () => {
+    // 7.5M emoji: 15M UTF-16 units, but 30M bytes.
+    const description = "🛒".repeat(7.5 * 1024 * 1024);
+    const requests = [{ method: "CREATE", data: { id: "1", description } }];
+    expect(description.length).toBeLessThan(28 * 1024 * 1024);
+    expect(() => prepareItemsBatch({ requests })).toThrow(/28 MB cap/);
   });
+});
 
-  test("throws above the 30 MB body cap", () => {
-    // Build a single huge request that pushes the body past 30 MB.
-    const bigDescription = "x".repeat(31 * 1024 * 1024);
-    const requests = [
-      {
-        method: "CREATE",
-        data: { retailer_id: "SKU-big", description: bigDescription },
-      },
-    ];
-    expect(() => prepareItemsBatch({ requests })).toThrow(/30 MB cap/);
-  });
-
-  test("byte counting catches multibyte payloads JS chars would miss", () => {
-    // "🛒" is 4 bytes in UTF-8 but 2 UTF-16 code units (JS `.length` = 2).
-    // Build a payload that's just under 30M chars but over 30M bytes — the
-    // old `.length` check would have let it through; byteLength correctly
-    // rejects it.
-    const fourByteChar = "🛒"; // 4 bytes UTF-8, 2 UTF-16 units
-    // 16 MB of emoji = 32 MB UTF-8 bytes but 32M UTF-16 units (which is also
-    // over the cap by `.length`, so we need something more subtle). Construct
-    // a string ~16M chars made of 4-byte emoji → 64 MB UTF-8 bytes, 16M+
-    // UTF-16 units. `.length` < 30M chars but byteLength > 30M bytes.
-    // Then wrap in JSON structure with the requested retailer_id etc.
-    // We use 8M emoji (16M UTF-16 units, 32M UTF-8 bytes).
-    const heavyDescription = fourByteChar.repeat(8 * 1024 * 1024);
-    const requests = [
-      {
-        method: "CREATE",
-        data: { retailer_id: "SKU-emoji", description: heavyDescription },
-      },
-    ];
-    // Sanity check on the test setup: chars < 30M, bytes > 30M.
-    const json = JSON.stringify({
-      requests,
-      allow_upsert: false,
-      item_type: "PRODUCT_ITEM",
+describe("summarizeItemsBatch", () => {
+  test("keeps problem items and flags a batch with no handle", () => {
+    const res = summarizeItemsBatch({
+      handles: [],
+      validation_status: [
+        { retailer_id: "ok", errors: [], warnings: [] },
+        { retailer_id: "bad", errors: [{ message: "x" }] },
+      ],
     });
-    expect(json.length).toBeLessThan(30 * 1024 * 1024);
-    expect(Buffer.byteLength(json, "utf8")).toBeGreaterThan(30 * 1024 * 1024);
-    // The check should fire on bytes.
-    expect(() => prepareItemsBatch({ requests })).toThrow(/30 MB cap/);
+    expect(res.items_with_problems).toBe(1);
+    expect(res.validation_status[0]!.retailer_id).toBe("bad");
+    expect(res.note).toBeDefined();
+  });
+});
+
+describe("dpaCreativeBody", () => {
+  const input = {
+    name: "n",
+    page_id: "P",
+    product_set_id: "S",
+    link: "https://shop.example",
+    message: "m",
+    headline_name: "{{product.name}}",
+    call_to_action_type: "SHOP_NOW",
+  };
+
+  test("omits call_to_action.value and passes template_url_spec through", () => {
+    const template_url_spec = { web: { url: "https://t/?id={{product.retailer_id}}" } };
+    expect(dpaCreativeBody({ ...input, template_url_spec })).toEqual({
+      name: "n",
+      product_set_id: "S",
+      object_story_spec: {
+        page_id: "P",
+        template_data: {
+          link: "https://shop.example",
+          message: "m",
+          name: "{{product.name}}",
+          call_to_action: { type: "SHOP_NOW" },
+        },
+      },
+      template_url_spec,
+    });
   });
 
-  test("DELETE method only needs retailer_id", () => {
-    const { body } = prepareItemsBatch({
-      requests: [{ method: "DELETE", data: { retailer_id: "SKU-DEAD" } }],
-    });
-    expect(((body.requests as unknown[])[0] as Record<string, unknown>).method).toBe(
-      "DELETE",
+  test("rejects tokens in link, also when URL-encoded", () => {
+    for (const token of ["{{product.url}}", "%7B%7Bproduct.url%7D%7D"]) {
+      expect(() => dpaCreativeBody({ ...input, link: `https://x/?u=${token}` })).toThrow(
+        /template_url_spec/,
+      );
+    }
+  });
+});
+
+describe("assertSchedule", () => {
+  const url = "https://x/feed.csv";
+  test("requires the fields each interval needs", () => {
+    expect(() => assertSchedule({ url, interval: "HOURLY" })).not.toThrow();
+    expect(() => assertSchedule({ url, interval: "DAILY", hour: 0 })).not.toThrow();
+    expect(() => assertSchedule({ url, interval: "DAILY" })).toThrow(/hour/);
+    expect(() => assertSchedule({ url, interval: "WEEKLY" })).toThrow(
+      /hour and day_of_week/,
     );
+    expect(() => assertSchedule({ url, interval: "MONTHLY", hour: 1 })).toThrow(
+      /day_of_month/,
+    );
+  });
+});
+
+describe("catalog tools", () => {
+  test("lists return next_cursor and accept it back", async () => {
+    const { calls, text } = await callTool(
+      "list_catalogs",
+      { business_id: "B", cursor: "C1" },
+      () => ({ data: [{ id: "1" }], paging: { next: "x", cursors: { after: "C2" } } }),
+    );
+    expect(calls[0]!.url.searchParams.get("after")).toBe("C1");
+    expect(JSON.parse(text)).toEqual({ data: [{ id: "1" }], next_cursor: "C2" });
+  });
+
+  test("create_dpa_creative opt_out_all also turns off the catalog format change", async () => {
+    const { calls } = await callTool(
+      "create_dpa_creative",
+      {
+        account_id: "1",
+        name: "n",
+        page_id: "P",
+        product_set_id: "S",
+        link: "https://shop.example",
+        message: "m",
+        advantage_plus: "opt_out_all",
+      },
+      () => ({ id: "C" }),
+    );
+    expect(calls[0]!.body.format_transformation_spec).toEqual([
+      { format: "catalog_single_media", data_source: ["none"] },
+    ]);
+    expect(calls[0]!.body).not.toHaveProperty("advantage_plus");
+  });
+
+  test("check_catalog_batch asks for invalid IDs", async () => {
+    const { calls, text } = await callTool(
+      "check_catalog_batch",
+      { catalog_id: "1", handle: "H" },
+      () => ({ data: [{ handle: "H", status: "finished" }] }),
+    );
+    const { searchParams } = calls[0]!.url;
+    expect(searchParams.get("load_ids_of_invalid_requests")).toBe("true");
+    expect(JSON.parse(text).status).toBe("finished");
+  });
+
+  test("get_catalog_diagnostics sends filters as JSON arrays", async () => {
+    const { calls } = await callTool(
+      "get_catalog_diagnostics",
+      { catalog_id: "1", types: ["EVENT_SOURCE_ISSUES", "CATEGORY"] },
+      () => ({ data: [] }),
+    );
+    const { searchParams } = calls[0]!.url;
+    expect(searchParams.get("types")).toBe('["EVENT_SOURCE_ISSUES","CATEGORY"]');
+    expect(searchParams.has("severities")).toBe(false);
+  });
+
+  test("upload_product_feed sends a local file as multipart", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "feed-test-"));
+    try {
+      const file_path = path.join(dir, "items.csv");
+      await writeFile(file_path, "id,price\n1,5 USD\n");
+      const { calls, text } = await callTool(
+        "upload_product_feed",
+        { feed_id: "F", update_only: true, file_path },
+        () => ({ id: "U" }),
+      );
+      const form = calls[0]!.body as FormData;
+      expect(form.get("update_only")).toBe("true");
+      expect(await (form.get("file") as Blob).text()).toContain("5 USD");
+      expect(JSON.parse(text).upload_id).toBe("U");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("get_feed_upload_status picks the newest upload of a feed", async () => {
+    const { calls, text } = await callTool(
+      "get_feed_upload_status",
+      { feed_id: "F" },
+      (url) =>
+        url.pathname.endsWith("/uploads")
+          ? {
+              data: [
+                { id: "old", start_time: "2026-01-01T00:00:00+0000" },
+                { id: "new", start_time: "2026-02-01T00:00:00+0000" },
+              ],
+            }
+          : { data: [{ summary: "bad price" }] },
+    );
+    expect(calls[1]!.url.pathname).toEndWith("/new/errors");
+    expect(JSON.parse(text).upload.id).toBe("new");
   });
 });

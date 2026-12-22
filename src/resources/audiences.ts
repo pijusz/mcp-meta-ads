@@ -23,6 +23,9 @@ const SINGLE_FIELDS = [
   "delivery_status",
   "operation_status",
   "data_source",
+  "customer_file_source",
+  "is_value_based",
+  "pixel_id",
   "lookalike_spec",
   "rule",
   "retention_days",
@@ -48,7 +51,8 @@ export function registerAudienceResources(server: McpServer): void {
     idVar: "audienceId",
     defaultFields: SINGLE_FIELDS,
     title: "Single custom audience",
-    description: "Audience details by ID, including subtype and lookalike spec.",
+    description:
+      "Audience details by ID, including rule, retention, lookalike spec and operation_status.",
     priority: 0.6,
   });
 }

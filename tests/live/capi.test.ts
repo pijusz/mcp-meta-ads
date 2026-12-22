@@ -74,6 +74,7 @@ describe.skipIf(!liveCapiTestsEnabled())(`[live] CAPI (${liveCapiSkipReason()})`
           client_ip_address: "203.0.113.4",
           client_user_agent: "Mozilla/5.0",
         },
+        referrer_url: "https://example.invalid/",
       }),
     );
     const res = await graphFetch<{ events_received?: number }>(`${pixelId}/events`, {

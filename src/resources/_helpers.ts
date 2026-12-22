@@ -4,6 +4,7 @@ import { graphFetch, graphPaginate } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { errorPayload } from "@/utils/errors";
 import { paginationParams } from "@/utils/pagination";
+import { redactTokens } from "@/utils/tool-response";
 
 export function errorContents(uri: string, err: unknown) {
   return {
@@ -11,7 +12,7 @@ export function errorContents(uri: string, err: unknown) {
       {
         uri,
         mimeType: "application/json",
-        text: JSON.stringify(errorPayload(err), null, 2),
+        text: redactTokens(JSON.stringify(errorPayload(err), null, 2)),
       },
     ],
   };
@@ -74,7 +75,7 @@ function registerListResourceVariant(
             {
               uri: uri.href,
               mimeType: "application/json",
-              text: JSON.stringify(result, null, 2),
+              text: redactTokens(JSON.stringify(result, null, 2)),
             },
           ],
         };
@@ -138,7 +139,7 @@ function registerSingleResourceVariant(
             {
               uri: uri.href,
               mimeType: "application/json",
-              text: JSON.stringify(data, null, 2),
+              text: redactTokens(JSON.stringify(data, null, 2)),
             },
           ],
         };

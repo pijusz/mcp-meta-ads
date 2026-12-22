@@ -1,6 +1,6 @@
 import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
-import type { ZodRawShape } from "zod";
+import { type ZodRawShape, z } from "zod";
 
 const READ_ONLY: ToolAnnotations = {
   readOnlyHint: true,
@@ -49,10 +49,23 @@ const WRITE: ToolAnnotations = {
 export function writeAnnotationsFor(name: string): ToolAnnotations {
   if (/^(delete|archive|remove)_/.test(name) || name === "raw_graph_delete")
     return REMOVE;
-  if (/^(update|pause|resume)_/.test(name) || name === "bulk_upsert_products")
+  if (
+    /^(update|pause|resume|replace)_/.test(name) ||
+    /^(bulk_upsert_products|upload_product_feed)$/.test(name)
+  )
     return OVERWRITE;
   if (/^(create|duplicate|upload|add|send)_/.test(name)) return ADDITIVE;
   return WRITE;
+}
+
+/**
+ * Reject arguments a tool doesn't know. The SDK's default is to drop them, so a
+ * misspelled setting would look applied while the ad ran without it.
+ */
+function strict<Args extends ZodRawShape>(shape: Args): Args {
+  // registerTool accepts a schema as well as a shape; its types only infer
+  // handler arguments from the shape.
+  return z.strictObject(shape) as unknown as Args;
 }
 
 export function readTool<Args extends ZodRawShape>(
@@ -64,7 +77,7 @@ export function readTool<Args extends ZodRawShape>(
 ) {
   return server.registerTool(
     name,
-    { description, inputSchema, annotations: READ_ONLY },
+    { description, inputSchema: strict(inputSchema), annotations: READ_ONLY },
     handler,
   );
 }
@@ -78,7 +91,11 @@ export function writeTool<Args extends ZodRawShape>(
 ) {
   return server.registerTool(
     name,
-    { description, inputSchema, annotations: writeAnnotationsFor(name) },
+    {
+      description,
+      inputSchema: strict(inputSchema),
+      annotations: writeAnnotationsFor(name),
+    },
     handler,
   );
 }

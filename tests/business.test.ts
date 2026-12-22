@@ -49,7 +49,7 @@ describe("fetchBmEdges — owned/client edge composition", () => {
     );
     expect(captured).toHaveLength(1);
     expect(captured[0].url).toContain("/biz_999/owned_ad_accounts");
-    expect(out.map((r) => r.id)).toEqual(["act_1"]);
+    expect(out.data.map((r) => r.id)).toEqual(["act_1"]);
   });
 
   test("CLIENT only calls /client_X, not /owned_X", async () => {
@@ -63,7 +63,7 @@ describe("fetchBmEdges — owned/client edge composition", () => {
     );
     expect(captured).toHaveLength(1);
     expect(captured[0].url).toContain("/biz_999/client_pages");
-    expect(out.map((r) => r.id)).toEqual(["act_2"]);
+    expect(out.data.map((r) => r.id)).toEqual(["act_2"]);
   });
 
   test("BOTH calls both edges and dedupes IDs that appear in both", async () => {
@@ -80,12 +80,40 @@ describe("fetchBmEdges — owned/client edge composition", () => {
       50,
     );
     expect(captured).toHaveLength(2);
-    expect(out.map((r) => r.id).sort()).toEqual(["act_A", "act_B", "act_C"]);
+    expect(out.data.map((r) => r.id).sort()).toEqual(["act_A", "act_B", "act_C"]);
   });
 
   test("pixels edge name is composed correctly", async () => {
     const { captured } = stubFetch(() => ({ data: [] }));
     await fetchBmEdges<{ id: string }>("biz_999", "pixels", "OWNED", "id", 50);
     expect(captured[0].url).toContain("/biz_999/owned_pixels");
+  });
+
+  test("BOTH keeps a cursor per edge and skips the exhausted one", async () => {
+    const page = (id: string, after?: string) => ({
+      data: [{ id }],
+      ...(after && { paging: { cursors: { after }, next: "https://next" } }),
+    });
+    const { captured } = stubFetch((url) => {
+      if (url.includes("/owned_")) return page("act_A", "o&1=");
+      return page("act_B");
+    });
+    const first = await fetchBmEdges("biz_999", "ad_accounts", "BOTH", "id", 1);
+    expect(first.next_cursor).toBeDefined();
+
+    captured.length = 0;
+    await fetchBmEdges("biz_999", "ad_accounts", "BOTH", "id", 1, first.next_cursor);
+    expect(captured).toHaveLength(1);
+    expect(captured[0].url).toContain("/owned_ad_accounts");
+    expect(new URL(captured[0].url).searchParams.get("after")).toBe("o&1=");
+  });
+
+  test("no next_cursor on the last page; a foreign cursor is rejected", async () => {
+    stubFetch(() => ({ data: [{ id: "1" }] }));
+    const out = await fetchBmEdges("biz_999", "pages", "OWNED", "id", 1);
+    expect(out).toEqual({ data: [{ id: "1" }] });
+    await expect(
+      fetchBmEdges("biz_999", "pages", "OWNED", "id", 1, "client=abc"),
+    ).rejects.toThrow("Invalid cursor");
   });
 });
