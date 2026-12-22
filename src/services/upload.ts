@@ -5,15 +5,11 @@ import type { IncomingMessage } from "node:http";
 import { request } from "node:https";
 import { BlockList, isIP } from "node:net";
 import path from "node:path";
-import { classifyError, graphFetch } from "@/services/meta-graph-api";
+import { classifyError, graphFetch, sleep } from "@/services/meta-graph-api";
 import { MetaApiError } from "@/utils/errors";
 import { log } from "@/utils/logger";
 
-const MB = 1024 * 1024;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+export const MB = 1024 * 1024;
 
 /** Size of a local file, with clear errors for the usual path mistakes. */
 export async function localFileSize(filePath: string, maxBytes?: number) {

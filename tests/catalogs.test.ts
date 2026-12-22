@@ -1,137 +1,100 @@
-import { afterEach, describe, expect, test } from "bun:test";
-
-process.env.META_ADS_ENV_FILE = "/tmp/mcp-meta-ads-test-no-such-file.env";
-process.env.META_ADS_ACCESS_TOKEN = "test-token";
-
+import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import {
-  assertSchedule,
-  dpaCreativeBody,
-  prepareItemsBatch,
-  registerCatalogTools,
-  summarizeItemsBatch,
-} from "@/tools/catalogs";
+import { callTool, isolateGraph } from "./_harness";
 
-const originalFetch = globalThis.fetch;
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-});
+isolateGraph();
 
-async function callTool(
-  name: string,
-  args: Record<string, unknown>,
-  reply: (url: URL) => unknown,
-) {
-  const calls: Array<{ url: URL; body: any }> = [];
-  globalThis.fetch = (async (url: string, init: RequestInit) => {
-    const { body } = init;
-    calls.push({
-      url: new URL(url),
-      body: typeof body === "string" ? JSON.parse(body) : body,
-    });
-    return Response.json(reply(new URL(url)));
-  }) as unknown as typeof fetch;
-  const server = new McpServer({ name: "test", version: "0" });
-  registerCatalogTools(server);
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  const client = new Client({ name: "test", version: "0" });
-  await Promise.all([server.connect(b), client.connect(a)]);
-  const res: any = await client.callTool({ name, arguments: args });
-  await client.close();
-  return { calls, text: res.content[0].text as string, isError: res.isError === true };
-}
+describe("bulk_upsert_products", () => {
+  const upsert = (requests: unknown[], options = {}) =>
+    callTool("bulk_upsert_products", { catalog_id: "1", requests, ...options }, () => ({
+      handles: ["H"],
+    }));
 
-describe("prepareItemsBatch — local validation before sending to /items_batch", () => {
-  test("defaults to upsert and PRODUCT_ITEM", () => {
+  test("defaults to upsert and PRODUCT_ITEM", async () => {
     const requests = [{ method: "CREATE", data: { id: "SKU-1", title: "Shirt" } }];
-    expect(prepareItemsBatch({ requests }).body).toEqual({
+    const { sent } = await upsert(requests);
+    expect(sent[0]!.body).toEqual({
       requests,
       allow_upsert: true,
       item_type: "PRODUCT_ITEM",
     });
   });
 
-  test("keeps explicit allow_upsert and item_type", () => {
-    const { body } = prepareItemsBatch({
-      requests: [{ method: "UPDATE", data: { hotel_id: "H", name: "Hotel" } }],
-      allow_upsert: false,
-      item_type: "HOTEL",
-    });
-    expect(body).toMatchObject({ allow_upsert: false, item_type: "HOTEL" });
+  test("keeps explicit allow_upsert and item_type", async () => {
+    const requests = [{ method: "UPDATE", data: { hotel_id: "H", name: "Hotel" } }];
+    const { sent } = await upsert(requests, { allow_upsert: false, item_type: "HOTEL" });
+    expect(sent[0]!.body).toMatchObject({ allow_upsert: false, item_type: "HOTEL" });
   });
 
-  test("names the replacement for field names Meta would ignore", () => {
-    expect(() =>
-      prepareItemsBatch({
-        requests: [{ method: "CREATE", data: { retailer_id: "1", image_url: "u" } }],
-      }),
-    ).toThrow("requests[0]: rename retailer_id → id, image_url → image_link");
+  const deletions = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ method: "DELETE", data: { id: `${i}` } }));
+
+  test.each([
+    [
+      "field names Meta would ignore",
+      [{ method: "CREATE", data: { retailer_id: "1", image_url: "u" } }],
+      "requests[0]: rename retailer_id → id, image_url → image_link",
+    ],
+    [
+      "a product without an id",
+      [...deletions(1), { method: "UPDATE", data: { price: "5.00 USD" } }],
+      "requests[1]: data.id",
+    ],
+    ["over 5000 rows", deletions(5_001), "exceeds the 5000-per-batch cap"],
+  ])("rejects %s", async (_name, requests, message) => {
+    const { data, sent } = await upsert(requests);
+    expect(data.error.message).toContain(message);
+    expect(sent).toHaveLength(0);
   });
 
-  test("requires an id on every product", () => {
-    expect(() =>
-      prepareItemsBatch({
-        requests: [
-          { method: "DELETE", data: { id: "1" } },
-          { method: "UPDATE", data: { price: "5.00 USD" } },
-        ],
-      }),
-    ).toThrow(/requests\[1\].*id/);
+  test("accepts exactly 5000 rows", async () => {
+    expect((await upsert(deletions(5_000))).isError).toBe(false);
   });
 
-  test("enforces the row cap at exactly 5000", () => {
-    const rows = (n: number) =>
-      Array.from({ length: n }, (_, i) => ({ method: "DELETE", data: { id: `${i}` } }));
-    expect(() => prepareItemsBatch({ requests: [] })).toThrow(/cannot be empty/);
-    expect(() => prepareItemsBatch({ requests: rows(5_000) })).not.toThrow();
-    expect(() => prepareItemsBatch({ requests: rows(5_001) })).toThrow(
-      /exceeds the 5000-per-batch cap/,
-    );
-  });
-
-  test("measures the 28 MB cap in UTF-8 bytes, not string length", () => {
+  test("measures the 28 MB cap in UTF-8 bytes, not string length", async () => {
     // 7.5M emoji: 15M UTF-16 units, but 30M bytes.
     const description = "🛒".repeat(7.5 * 1024 * 1024);
-    const requests = [{ method: "CREATE", data: { id: "1", description } }];
-    expect(description.length).toBeLessThan(28 * 1024 * 1024);
-    expect(() => prepareItemsBatch({ requests })).toThrow(/28 MB cap/);
+    const { data } = await upsert([{ method: "CREATE", data: { id: "1", description } }]);
+    expect(data.error.message).toContain("28 MB cap");
+  });
+
+  test("returns problem items and flags a batch with no handle", async () => {
+    const { data } = await callTool(
+      "bulk_upsert_products",
+      { catalog_id: "1", requests: deletions(1) },
+      () => ({
+        handles: [],
+        validation_status: [
+          { retailer_id: "ok", errors: [], warnings: [] },
+          { retailer_id: "bad", errors: [{ message: "x" }] },
+        ],
+      }),
+    );
+    expect(data.items_with_problems).toBe(1);
+    expect(data.validation_status[0].retailer_id).toBe("bad");
+    expect(data.note).toBeDefined();
   });
 });
 
-describe("summarizeItemsBatch", () => {
-  test("keeps problem items and flags a batch with no handle", () => {
-    const res = summarizeItemsBatch({
-      handles: [],
-      validation_status: [
-        { retailer_id: "ok", errors: [], warnings: [] },
-        { retailer_id: "bad", errors: [{ message: "x" }] },
-      ],
-    });
-    expect(res.items_with_problems).toBe(1);
-    expect(res.validation_status[0]!.retailer_id).toBe("bad");
-    expect(res.note).toBeDefined();
-  });
-});
-
-describe("dpaCreativeBody", () => {
+describe("create_dpa_creative", () => {
   const input = {
+    account_id: "1",
     name: "n",
     page_id: "P",
     product_set_id: "S",
     link: "https://shop.example",
     message: "m",
-    headline_name: "{{product.name}}",
-    call_to_action_type: "SHOP_NOW",
   };
 
-  test("omits call_to_action.value and passes template_url_spec through", () => {
+  test("omits call_to_action.value and passes template_url_spec through", async () => {
     const template_url_spec = { web: { url: "https://t/?id={{product.retailer_id}}" } };
-    expect(dpaCreativeBody({ ...input, template_url_spec })).toEqual({
+    const { sent } = await callTool("create_dpa_creative", {
+      ...input,
+      template_url_spec,
+    });
+    expect(sent[0]!.body).toEqual({
       name: "n",
       product_set_id: "S",
       object_story_spec: {
@@ -147,79 +110,85 @@ describe("dpaCreativeBody", () => {
     });
   });
 
-  test("rejects tokens in link, also when URL-encoded", () => {
-    for (const token of ["{{product.url}}", "%7B%7Bproduct.url%7D%7D"]) {
-      expect(() => dpaCreativeBody({ ...input, link: `https://x/?u=${token}` })).toThrow(
-        /template_url_spec/,
-      );
-    }
+  test.each(["{{product.url}}", "%7B%7Bproduct.url%7D%7D"])(
+    "rejects %s in link",
+    async (token) => {
+      const link = `https://x.example/?u=${token}`;
+      const { data, sent } = await callTool("create_dpa_creative", { ...input, link });
+      expect(data.error.message).toContain("template_url_spec");
+      expect(sent).toHaveLength(0);
+    },
+  );
+
+  test("opt_out_all also turns off the catalog format change", async () => {
+    const { sent } = await callTool("create_dpa_creative", {
+      ...input,
+      advantage_plus: "opt_out_all",
+    });
+    expect(sent[0]!.body.format_transformation_spec).toEqual([
+      { format: "catalog_single_media", data_source: ["none"] },
+    ]);
+    expect(sent[0]!.body).not.toHaveProperty("advantage_plus");
   });
 });
 
-describe("assertSchedule", () => {
-  const url = "https://x/feed.csv";
-  test("requires the fields each interval needs", () => {
-    expect(() => assertSchedule({ url, interval: "HOURLY" })).not.toThrow();
-    expect(() => assertSchedule({ url, interval: "DAILY", hour: 0 })).not.toThrow();
-    expect(() => assertSchedule({ url, interval: "DAILY" })).toThrow(/hour/);
-    expect(() => assertSchedule({ url, interval: "WEEKLY" })).toThrow(
-      /hour and day_of_week/,
-    );
-    expect(() => assertSchedule({ url, interval: "MONTHLY", hour: 1 })).toThrow(
-      /day_of_month/,
-    );
+describe("create_product_feed schedules", () => {
+  const create = (schedule: Record<string, unknown>, key = "schedule") =>
+    callTool("create_product_feed", {
+      catalog_id: "1",
+      name: "f",
+      [key]: { url: "https://x/feed.csv", ...schedule },
+    });
+
+  test.each([
+    [{ interval: "DAILY" }, "needs hour."],
+    [{ interval: "WEEKLY" }, "needs hour and day_of_week."],
+    [{ interval: "MONTHLY", hour: 1 }, "needs day_of_month."],
+  ])("rejects %j", async (schedule, message) => {
+    for (const key of ["schedule", "update_schedule"]) {
+      const { data, sent } = await create(schedule, key);
+      expect(data.error.message).toContain(message);
+      expect(sent).toHaveLength(0);
+    }
   });
+
+  test.each([{ interval: "HOURLY" }, { interval: "DAILY", hour: 0 }])(
+    "accepts %j",
+    async (schedule) => {
+      expect((await create(schedule)).isError).toBe(false);
+    },
+  );
 });
 
 describe("catalog tools", () => {
   test("lists return next_cursor and accept it back", async () => {
-    const { calls, text } = await callTool(
+    const { sent, data } = await callTool(
       "list_catalogs",
-      { business_id: "B", cursor: "C1" },
+      { business_id: "B", after: "C1" },
       () => ({ data: [{ id: "1" }], paging: { next: "x", cursors: { after: "C2" } } }),
     );
-    expect(calls[0]!.url.searchParams.get("after")).toBe("C1");
-    expect(JSON.parse(text)).toEqual({ data: [{ id: "1" }], next_cursor: "C2" });
-  });
-
-  test("create_dpa_creative opt_out_all also turns off the catalog format change", async () => {
-    const { calls } = await callTool(
-      "create_dpa_creative",
-      {
-        account_id: "1",
-        name: "n",
-        page_id: "P",
-        product_set_id: "S",
-        link: "https://shop.example",
-        message: "m",
-        advantage_plus: "opt_out_all",
-      },
-      () => ({ id: "C" }),
-    );
-    expect(calls[0]!.body.format_transformation_spec).toEqual([
-      { format: "catalog_single_media", data_source: ["none"] },
-    ]);
-    expect(calls[0]!.body).not.toHaveProperty("advantage_plus");
+    expect(sent[0]!.url.searchParams.get("after")).toBe("C1");
+    expect(data).toEqual({ data: [{ id: "1" }], next_cursor: "C2" });
   });
 
   test("check_catalog_batch asks for invalid IDs", async () => {
-    const { calls, text } = await callTool(
+    const { sent, data } = await callTool(
       "check_catalog_batch",
       { catalog_id: "1", handle: "H" },
       () => ({ data: [{ handle: "H", status: "finished" }] }),
     );
-    const { searchParams } = calls[0]!.url;
+    const { searchParams } = sent[0]!.url;
     expect(searchParams.get("load_ids_of_invalid_requests")).toBe("true");
-    expect(JSON.parse(text).status).toBe("finished");
+    expect(data.status).toBe("finished");
   });
 
   test("get_catalog_diagnostics sends filters as JSON arrays", async () => {
-    const { calls } = await callTool(
+    const { sent } = await callTool(
       "get_catalog_diagnostics",
       { catalog_id: "1", types: ["EVENT_SOURCE_ISSUES", "CATEGORY"] },
       () => ({ data: [] }),
     );
-    const { searchParams } = calls[0]!.url;
+    const { searchParams } = sent[0]!.url;
     expect(searchParams.get("types")).toBe('["EVENT_SOURCE_ISSUES","CATEGORY"]');
     expect(searchParams.has("severities")).toBe(false);
   });
@@ -229,25 +198,25 @@ describe("catalog tools", () => {
     try {
       const file_path = path.join(dir, "items.csv");
       await writeFile(file_path, "id,price\n1,5 USD\n");
-      const { calls, text } = await callTool(
+      const { sent, data } = await callTool(
         "upload_product_feed",
         { feed_id: "F", update_only: true, file_path },
         () => ({ id: "U" }),
       );
-      const form = calls[0]!.body as FormData;
+      const form = sent[0]!.body as FormData;
       expect(form.get("update_only")).toBe("true");
       expect(await (form.get("file") as Blob).text()).toContain("5 USD");
-      expect(JSON.parse(text).upload_id).toBe("U");
+      expect(data.upload_id).toBe("U");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 
   test("get_feed_upload_status picks the newest upload of a feed", async () => {
-    const { calls, text } = await callTool(
+    const { sent, data } = await callTool(
       "get_feed_upload_status",
       { feed_id: "F" },
-      (url) =>
+      ({ url }) =>
         url.pathname.endsWith("/uploads")
           ? {
               data: [
@@ -257,7 +226,7 @@ describe("catalog tools", () => {
             }
           : { data: [{ summary: "bad price" }] },
     );
-    expect(calls[1]!.url.pathname).toEndWith("/new/errors");
-    expect(JSON.parse(text).upload.id).toBe("new");
+    expect(sent[1]!.url.pathname).toEndWith("/new/errors");
+    expect(data.upload.id).toBe("new");
   });
 });

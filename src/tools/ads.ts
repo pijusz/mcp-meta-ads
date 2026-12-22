@@ -4,9 +4,11 @@ import { graphFetch } from "@/services/meta-graph-api";
 import { assertCreativeSpec } from "@/tools/creatives";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
-import { registerStatusTool } from "@/utils/mutations";
+import { registerDeleteTool, registerStatusTool, updateObject } from "@/utils/mutations";
 import { readTool, writeTool } from "@/utils/register-tool";
 import {
+  ACCOUNT_ID,
+  assertExactlyOne,
   COPY_STATUS,
   CREATE_STATUS,
   EXTRA,
@@ -16,7 +18,7 @@ import {
   VALIDATE_ONLY,
   withValidateOnly,
 } from "@/utils/schemas";
-import { assertHasFields, run, stripUndefined } from "@/utils/tool-response";
+import { run, stripUndefined } from "@/utils/tool-response";
 
 /** Ad tools. An ad links an ad set to a creative (see tools/creatives.ts). */
 
@@ -46,8 +48,8 @@ interface AdPreview {
   transformation_spec?: unknown;
 }
 
-/** Swap Meta's iframe markup for the URL inside it. Exported for tests. */
-export function simplifyPreview({ body, transformation_spec }: AdPreview) {
+/** Swap Meta's iframe markup for the URL inside it. */
+function simplifyPreview({ body, transformation_spec }: AdPreview) {
   const src = body?.match(/<iframe[^>]*\ssrc=["']([^"']+)["']/i)?.[1];
   return {
     ...(src ? { url: src.replaceAll("&amp;", "&") } : { body }),
@@ -63,7 +65,7 @@ export function registerAdTools(server: McpServer): void {
 
 Build the creative with create_creative, then pass creative: { creative_id }. An inline creative spec also works. An ad set with is_dynamic_creative takes one ad only.`,
     {
-      account_id: z.string().describe("Ad account ID, with or without 'act_' prefix."),
+      account_id: ACCOUNT_ID,
       adset_id: z.string(),
       name: z.string().min(1),
       creative: JSON_OBJECT.describe("{ creative_id } or an inline creative spec."),
@@ -103,17 +105,10 @@ Build the creative with create_creative, then pass creative: { creative_id }. An
     run(async (args) => {
       const { ad_id, validate_only, extra, ...fields } = args;
       const body = { ...stripUndefined(fields), ...extra };
-      assertHasFields(body);
       if (fields.creative) assertCreativeSpec(fields.creative);
-      const res = await graphFetch<{ success?: boolean }>(ad_id, {
-        method: "POST",
-        body: withValidateOnly(body, validate_only),
-        repeatable: true,
-      });
       return {
         ad_id,
-        success: res.success ?? true,
-        ...(validate_only && { validated: true }),
+        ...(await updateObject(ad_id, body, { validateOnly: validate_only })),
       };
     }),
   );
@@ -156,7 +151,7 @@ Common ad_format values: MOBILE_FEED_STANDARD, DESKTOP_FEED_STANDARD, FACEBOOK_S
     {
       ad_id: z.string().optional(),
       creative_id: z.string().optional(),
-      account_id: z.string().optional().describe("Needed with `creative`."),
+      account_id: ACCOUNT_ID.optional().describe("Needed with `creative`."),
       creative: JSON_OBJECT.optional().describe("Unsaved creative spec."),
       ad_format: z.string().default("MOBILE_FEED_STANDARD"),
       creative_feature: z
@@ -173,11 +168,7 @@ Common ad_format values: MOBILE_FEED_STANDARD, DESKTOP_FEED_STANDARD, FACEBOOK_S
     },
     run(async (args) => {
       const { ad_id, creative_id, account_id, creative } = args;
-      if ([ad_id, creative_id, creative].filter(Boolean).length !== 1) {
-        throw new MetaApiError({
-          message: "Provide exactly one of ad_id / creative_id / creative.",
-        });
-      }
+      assertExactlyOne(args, "ad_id", "creative_id", "creative");
       if (creative && !account_id) {
         throw new MetaApiError({ message: "creative needs account_id." });
       }
@@ -188,11 +179,10 @@ Common ad_format values: MOBILE_FEED_STANDARD, DESKTOP_FEED_STANDARD, FACEBOOK_S
       const res = await graphFetch<{ data?: AdPreview[] }>(path, {
         params: {
           ad_format: args.ad_format,
-          creative: creative && JSON.stringify(creative),
+          creative,
           creative_feature: args.creative_feature,
           dynamic_asset_label: args.dynamic_asset_label,
-          product_item_ids:
-            args.product_item_ids && JSON.stringify(args.product_item_ids),
+          product_item_ids: args.product_item_ids,
         },
       });
       return {
@@ -225,14 +215,11 @@ Common ad_format values: MOBILE_FEED_STANDARD, DESKTOP_FEED_STANDARD, FACEBOOK_S
     idField: "ad_id",
   });
 
-  writeTool(
-    server,
-    "delete_ad",
-    "⚠️ WRITE OPERATION — Soft-delete an ad. To stop delivery without losing it, use archive_ad. A dynamic creative ad can only be removed by deleting its ad set.",
-    { ad_id: z.string() },
-    run(async ({ ad_id }) => {
-      const res = await graphFetch<{ success?: boolean }>(ad_id, { method: "DELETE" });
-      return { ad_id, deleted: res.success ?? true };
-    }),
-  );
+  registerDeleteTool(server, {
+    name: "delete_ad",
+    description:
+      "⚠️ WRITE OPERATION — Soft-delete an ad. To stop delivery without losing it, use archive_ad. A dynamic creative ad can only be removed by deleting its ad set.",
+    inputSchema: { ad_id: z.string() },
+    idField: "ad_id",
+  });
 }

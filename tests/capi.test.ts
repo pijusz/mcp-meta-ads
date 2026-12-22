@@ -1,12 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { hashField } from "@/services/pii";
-import { type CapiEvent, EVENT, hashCapiUserData, prepareEvent } from "@/tools/capi";
-import { callTool, json, metaError, mockGraph } from "./_harness";
+import { type CapiEvent, hashCapiUserData, prepareEvent } from "@/tools/capi";
+import { callTool, isolateGraph, json, metaError, mockGraph } from "./_harness";
 
-const realFetch = globalThis.fetch;
-afterEach(() => {
-  globalThis.fetch = realFetch;
-});
+isolateGraph();
 
 const DAY = 86_400;
 const now = () => Math.floor(Date.now() / 1000);
@@ -197,11 +194,6 @@ describe("prepareEvent", () => {
       /in_store/,
     );
   });
-
-  test("unknown event keys are errors", () => {
-    expect(EVENT.safeParse(lead()).success).toBe(true);
-    expect(EVENT.safeParse({ ...lead(), event_sorce_url: "x" }).success).toBe(false);
-  });
 });
 
 describe("send_conversion_events", () => {
@@ -228,6 +220,15 @@ describe("send_conversion_events", () => {
     expect(out.data.error.message).toContain("events[2]:");
     expect(out.data.error.message).not.toContain("events[0]");
     expect(out.text).not.toContain("secret");
+  });
+
+  test("a misspelled event key is an error", async () => {
+    const out = await callTool("send_conversion_events", {
+      pixel_id: "1",
+      events: [{ ...lead(), event_sorce_url: "x" }],
+    });
+    expect(out.text).toContain("event_sorce_url");
+    expect(out.sent).toHaveLength(0);
   });
 
   test("a failed send still returns the generated IDs", async () => {

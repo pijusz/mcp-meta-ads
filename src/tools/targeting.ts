@@ -1,10 +1,13 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { getEnv } from "@/config/env";
+import { cached, tokenKey } from "@/services/cache";
 import { graphFetch } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
 import { readTool } from "@/utils/register-tool";
-import { fail, ok } from "@/utils/tool-response";
+import { ACCOUNT_ID, assertExactlyOne, JSON_OBJECT } from "@/utils/schemas";
+import { fail, ok, run } from "@/utils/tool-response";
 
 /**
  * Targeting helpers — wraps Meta's targeting search endpoints + a builder that
@@ -72,7 +75,6 @@ const PLATFORMS = [
   "whatsapp",
 ] as const;
 
-const ACCOUNT_ID = z.string().describe("Ad account ID, with or without 'act_'.");
 const DISTANCE_UNIT = z.enum(["mile", "kilometer"]);
 
 const GEO_SHAPE = {
@@ -107,17 +109,35 @@ const GEO_SHAPE = {
     .optional(),
 };
 
+const GEO = z.strictObject(GEO_SHAPE);
+type GeoInput = z.infer<typeof GEO>;
+
+const DETAILED_ITEM = z.object({
+  type: z.enum(DETAILED_TYPES),
+  id: z.string(),
+  name: z.string().optional(),
+});
+type DetailedItem = z.infer<typeof DETAILED_ITEM>;
+
+const BEHAVIORS_TTL_MS = 60 * 60 * 1000; // 1 hour: the catalog rarely changes
+
 /** Fetch one whole category class. This endpoint ignores `q`, so callers filter. */
-async function fetchBehaviors(): Promise<TargetingOption[]> {
-  const res = await graphFetch<SearchEnvelope<TargetingOption>>("search", {
-    params: { type: "adTargetingCategory", class: "behaviors", limit: 1000 },
-  });
-  return res.data ?? [];
+function fetchBehaviors(): Promise<TargetingOption[]> {
+  return cached(
+    tokenKey(getEnv().META_ADS_ACCESS_TOKEN, "behaviors"),
+    BEHAVIORS_TTL_MS,
+    async () => {
+      const res = await graphFetch<SearchEnvelope<TargetingOption>>("search", {
+        params: { type: "adTargetingCategory", class: "behaviors", limit: 1000 },
+      });
+      return res.data ?? [];
+    },
+  );
 }
 
 const normalizeName = (name: string) => name.trim().toLowerCase();
 
-export interface NameLookup {
+interface NameLookup {
   resolved: Array<{ id: string; name: string }>;
   unresolved: Array<{
     type: string;
@@ -163,16 +183,12 @@ export function registerTargetingTools(server: McpServer): void {
       limit: z.number().int().min(1).max(100).default(25),
       locale: z.string().default("en_US").describe("Result locale, e.g. en_US, lt_LT."),
     },
-    async ({ query, limit, locale }) => {
-      try {
-        const res = await graphFetch<SearchEnvelope<TargetingOption>>("search", {
-          params: { type: "adinterest", q: query, limit, locale },
-        });
-        return ok({ data: res.data ?? [] });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ query, limit, locale }) => {
+      const res = await graphFetch<SearchEnvelope<TargetingOption>>("search", {
+        params: { type: "adinterest", q: query, limit, locale },
+      });
+      return { data: res.data ?? [] };
+    }),
   );
 
   readTool(
@@ -208,23 +224,19 @@ export function registerTargetingTools(server: McpServer): void {
       limit: z.number().int().min(1).max(100).default(25),
       locale: z.string().default("en_US"),
     },
-    async ({ query, types, country_code, limit, locale }) => {
-      try {
-        const res = await graphFetch<SearchEnvelope<GeoResult>>("search", {
-          params: {
-            type: "adgeolocation",
-            q: query,
-            limit,
-            locale,
-            country_code,
-            location_types: types?.length ? JSON.stringify(types) : undefined,
-          },
-        });
-        return ok({ data: res.data ?? [] });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ query, types, country_code, limit, locale }) => {
+      const res = await graphFetch<SearchEnvelope<GeoResult>>("search", {
+        params: {
+          type: "adgeolocation",
+          q: query,
+          limit,
+          locale,
+          country_code,
+          location_types: types?.length ? types : undefined,
+        },
+      });
+      return { data: res.data ?? [] };
+    }),
   );
 
   readTool(
@@ -235,22 +247,18 @@ export function registerTargetingTools(server: McpServer): void {
       query: z.string().optional().describe("Omit to list all."),
       limit: z.number().int().min(1).max(1000).default(50),
     },
-    async ({ query, limit }) => {
-      try {
-        const words = normalizeName(query ?? "")
-          .split(/\s+/)
-          .filter(Boolean);
-        const matches = (await fetchBehaviors()).filter((b) => {
-          const text = [b.name, ...(b.path ?? []), b.description ?? ""]
-            .join(" ")
-            .toLowerCase();
-          return words.every((word) => text.includes(word));
-        });
-        return ok({ data: matches.slice(0, limit), total_matches: matches.length });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ query, limit }) => {
+      const words = normalizeName(query ?? "")
+        .split(/\s+/)
+        .filter(Boolean);
+      const matches = (await fetchBehaviors()).filter((b) => {
+        const text = [b.name, ...(b.path ?? []), b.description ?? ""]
+          .join(" ")
+          .toLowerCase();
+        return words.every((word) => text.includes(word));
+      });
+      return { data: matches.slice(0, limit), total_matches: matches.length };
+    }),
   );
 
   readTool(
@@ -264,17 +272,13 @@ export function registerTargetingTools(server: McpServer): void {
       limit: z.number().int().min(1).max(100).default(25),
       locale: z.string().default("en_US"),
     },
-    async ({ account_id, query, type, limit, locale }) => {
-      try {
-        const res = await graphFetch<SearchEnvelope<TargetingOption>>(
-          `${normalizeActId(account_id)}/targetingsearch`,
-          { params: { q: query, limit_type: type, limit, locale } },
-        );
-        return ok({ data: res.data ?? [] });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ account_id, query, type, limit, locale }) => {
+      const res = await graphFetch<SearchEnvelope<TargetingOption>>(
+        `${normalizeActId(account_id)}/targetingsearch`,
+        { params: { q: query, limit_type: type, limit, locale } },
+      );
+      return { data: res.data ?? [] };
+    }),
   );
 
   readTool(
@@ -285,17 +289,13 @@ export function registerTargetingTools(server: McpServer): void {
       query: z.string().default("").describe("Language name. Empty lists all."),
       limit: z.number().int().min(1).max(1000).default(50),
     },
-    async ({ query, limit }) => {
-      try {
-        const res = await graphFetch<SearchEnvelope<{ key: number; name: string }>>(
-          "search",
-          { params: { type: "adlocale", q: query, limit } },
-        );
-        return ok({ data: res.data ?? [] });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ query, limit }) => {
+      const res = await graphFetch<SearchEnvelope<{ key: number; name: string }>>(
+        "search",
+        { params: { type: "adlocale", q: query, limit } },
+      );
+      return { data: res.data ?? [] };
+    }),
   );
 
   readTool(
@@ -310,40 +310,30 @@ export function registerTargetingTools(server: McpServer): void {
       ids: z.array(z.string()).optional(),
       interest_names: z.array(z.string()).optional(),
     },
-    async ({ account_id, items, ids, interest_names }) => {
-      try {
-        const given = [items, ids, interest_names].filter((list) => list?.length);
-        if (given.length !== 1) {
-          throw new MetaApiError({
-            message: "Pass exactly one of items, ids or interest_names.",
-          });
-        }
-        const res = await graphFetch<SearchEnvelope<TargetingOption>>(
-          `${normalizeActId(account_id)}/targetingvalidation`,
-          {
-            params: {
-              targeting_list: items?.length ? JSON.stringify(items) : undefined,
-              id_list: ids?.length ? JSON.stringify(ids) : undefined,
-              name_list: interest_names?.length
-                ? JSON.stringify(interest_names)
-                : undefined,
-            },
+    run(async (args) => {
+      assertExactlyOne(args, "items", "ids", "interest_names");
+      const { account_id, items, ids, interest_names } = args;
+      const res = await graphFetch<SearchEnvelope<TargetingOption>>(
+        `${normalizeActId(account_id)}/targetingvalidation`,
+        {
+          params: {
+            targeting_list: items?.length ? items : undefined,
+            id_list: ids?.length ? ids : undefined,
+            name_list: interest_names?.length ? interest_names : undefined,
           },
-        );
-        const data = res.data ?? [];
-        const valid = data.filter((d) => d.valid !== false);
-        const invalid = interest_names?.length
-          ? interest_names.filter(
-              (n) => !valid.some((d) => normalizeName(d.name ?? "") === normalizeName(n)),
-            )
-          : (ids?.length ? ids : (items ?? []).map((item) => item.id)).filter(
-              (id) => !valid.some((d) => String(d.id) === id),
-            );
-        return ok({ data, invalid });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+        },
+      );
+      const data = res.data ?? [];
+      const valid = data.filter((d) => d.valid !== false);
+      const invalid = interest_names?.length
+        ? interest_names.filter(
+            (n) => !valid.some((d) => normalizeName(d.name ?? "") === normalizeName(n)),
+          )
+        : (ids?.length ? ids : (items ?? []).map((item) => item.id)).filter(
+            (id) => !valid.some((d) => String(d.id) === id),
+          );
+      return { data, invalid };
+    }),
   );
 
   readTool(
@@ -352,51 +342,42 @@ export function registerTargetingTools(server: McpServer): void {
     "Estimate audience size for a targeting spec. Without optimization_goal returns the reach range (users_*); with it, monthly actives for that goal (estimate_mau_*).",
     {
       account_id: ACCOUNT_ID,
-      targeting: z
-        .record(z.string(), z.unknown())
-        .describe("Meta targeting spec, e.g. from build_targeting."),
+      targeting: JSON_OBJECT.describe("Meta targeting spec, e.g. from build_targeting."),
       optimization_goal: z
         .string()
         .optional()
         .describe("e.g. OFFSITE_CONVERSIONS, LEAD_GENERATION, APP_INSTALLS."),
-      promoted_object: z
-        .record(z.string(), z.unknown())
-        .optional()
-        .describe("Only used with optimization_goal."),
+      promoted_object: JSON_OBJECT.optional().describe(
+        "Only used with optimization_goal.",
+      ),
       object_store_url: z
         .string()
         .optional()
         .describe("App store URL; only used without optimization_goal."),
     },
-    async (args) => {
-      try {
-        const goal = args.optimization_goal;
-        const unused = goal ? "object_store_url" : "promoted_object";
-        if (args[unused] !== undefined) {
-          throw new MetaApiError({
-            message: `${unused} can't be used ${goal ? "with" : "without"} optimization_goal.`,
-          });
-        }
-        const actId = normalizeActId(args.account_id);
-        const targeting_spec = JSON.stringify(args.targeting);
-        const res = await graphFetch<{ data?: unknown }>(
-          `${actId}/${goal ? "delivery_estimate" : "reachestimate"}`,
-          {
-            params: goal
-              ? {
-                  targeting_spec,
-                  optimization_goal: goal,
-                  promoted_object:
-                    args.promoted_object && JSON.stringify(args.promoted_object),
-                }
-              : { targeting_spec, object_store_url: args.object_store_url },
-          },
-        );
-        return ok({ data: res.data ?? res });
-      } catch (err) {
-        return fail(err);
+    run(async (args) => {
+      const goal = args.optimization_goal;
+      const unused = goal ? "object_store_url" : "promoted_object";
+      if (args[unused] !== undefined) {
+        throw new MetaApiError({
+          message: `${unused} can't be used ${goal ? "with" : "without"} optimization_goal.`,
+        });
       }
-    },
+      const actId = normalizeActId(args.account_id);
+      const res = await graphFetch<{ data?: unknown }>(
+        `${actId}/${goal ? "delivery_estimate" : "reachestimate"}`,
+        {
+          params: goal
+            ? {
+                targeting_spec: args.targeting,
+                optimization_goal: goal,
+                promoted_object: args.promoted_object,
+              }
+            : { targeting_spec: args.targeting, object_store_url: args.object_store_url },
+        },
+      );
+      return { data: res.data ?? res };
+    }),
   );
 
   // build_targeting does no mutations — it just looks up names and assembles a
@@ -423,10 +404,9 @@ Advantage+ audience (advantage_audience=true) treats the audience as a suggestio
       custom_locations: GEO_SHAPE.custom_locations.describe(
         "Pins by latitude + longitude or address_string; radius 0.63-50 miles / 1-80 km.",
       ),
-      exclude_geo: z
-        .strictObject(GEO_SHAPE)
-        .optional()
-        .describe("Locations to exclude, in the same shapes as above."),
+      exclude_geo: GEO.optional().describe(
+        "Locations to exclude, in the same shapes as above.",
+      ),
       locales: z
         .array(z.number().int())
         .max(50)
@@ -448,13 +428,7 @@ Advantage+ audience (advantage_audience=true) treats the audience as a suggestio
       behaviors: z.array(z.string()).optional().describe("Behavior names."),
       behavior_ids: z.array(z.string()).optional(),
       detailed_targeting: z
-        .array(
-          z.object({
-            type: z.enum(DETAILED_TYPES),
-            id: z.string(),
-            name: z.string().optional(),
-          }),
-        )
+        .array(DETAILED_ITEM)
         .optional()
         .describe("Items from search_targeting."),
       detailed_match: z
@@ -554,7 +528,12 @@ Advantage+ audience (advantage_audience=true) treats the audience as a suggestio
           throw new MetaApiError({ message: `Invalid targeting: ${problems.join(" ")}` });
         }
 
-        const allBehaviors = behaviors.length > 0 ? await fetchBehaviors() : [];
+        const lookupBehaviors = async () => {
+          const all = behaviors.length > 0 ? await fetchBehaviors() : [];
+          return lookupNames("behaviors", behaviors, async (name) =>
+            all.filter((b) => normalizeName(b.name).includes(normalizeName(name))),
+          );
+        };
         const [foundInterests, foundBehaviors] = await Promise.all([
           lookupNames("interests", interests, async (name) => {
             const res = await graphFetch<SearchEnvelope<TargetingOption>>("search", {
@@ -562,13 +541,7 @@ Advantage+ audience (advantage_audience=true) treats the audience as a suggestio
             });
             return res.data ?? [];
           }),
-          lookupNames("behaviors", behaviors, async (name) => {
-            const wanted = normalizeName(name);
-            const exact = allBehaviors.filter((b) => normalizeName(b.name) === wanted);
-            return exact.length > 0
-              ? exact
-              : allBehaviors.filter((b) => normalizeName(b.name).includes(wanted));
-          }),
+          lookupBehaviors(),
         ]);
 
         const unresolved = [...foundInterests.unresolved, ...foundBehaviors.unresolved];
@@ -612,30 +585,7 @@ Advantage+ audience (advantage_audience=true) treats the audience as a suggestio
 
 type Platform = (typeof PLATFORMS)[number];
 
-export interface DetailedItem {
-  type: (typeof DETAILED_TYPES)[number];
-  id: string;
-  name?: string;
-}
-
-export interface GeoInput {
-  countries?: string[];
-  country_groups?: string[];
-  regions?: string[];
-  cities?: Array<string | { key: string; radius?: number; distance_unit?: string }>;
-  zips?: string[];
-  geo_markets?: string[];
-  custom_locations?: Array<{
-    latitude?: number;
-    longitude?: number;
-    address_string?: string;
-    radius: number;
-    distance_unit: string;
-    name?: string;
-  }>;
-}
-
-export interface BuildTargetingInput extends GeoInput {
+interface BuildTargetingInput extends GeoInput {
   exclude_geo?: GeoInput;
   locales?: number[];
   age_min?: number;

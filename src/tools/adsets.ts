@@ -3,9 +3,10 @@ import { z } from "zod";
 import { graphFetch } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
-import { registerStatusTool } from "@/utils/mutations";
+import { registerDeleteTool, registerStatusTool, updateObject } from "@/utils/mutations";
 import { writeTool } from "@/utils/register-tool";
 import {
+  ACCOUNT_ID,
   assertPromotedObject,
   BID_STRATEGY,
   BUDGET,
@@ -19,7 +20,7 @@ import {
   VALIDATE_ONLY,
   withValidateOnly,
 } from "@/utils/schemas";
-import { assertHasFields, fail, ok, stripUndefined } from "@/utils/tool-response";
+import { run, stripUndefined } from "@/utils/tool-response";
 
 /**
  * Ad set mutation tools. Same pattern as campaigns.ts.
@@ -181,9 +182,9 @@ interface AdSetCopyResponse {
 
 /**
  * Merge an explicit Advantage+ audience flag into a targeting spec without
- * dropping other targeting_automation keys. Exported for testing.
+ * dropping other targeting_automation keys.
  */
-export function withAdvantageAudience(
+function withAdvantageAudience(
   targeting: Record<string, unknown>,
   advantageAudience: 0 | 1 | undefined,
 ): Record<string, unknown> {
@@ -202,9 +203,9 @@ export function withAdvantageAudience(
 /**
  * Turn the ROAS ratio into Meta's bid_constraints and catch bid settings Meta
  * always rejects. Updates may omit the amount, since the ad set may already have
- * one. Exported for testing.
+ * one.
  */
-export function bidFields(
+function bidConstraints(
   args: { bid_strategy?: string; bid_amount?: number; roas_average_floor?: number },
   isCreate: boolean,
 ): Record<string, unknown> {
@@ -226,15 +227,11 @@ export function bidFields(
       });
     }
   }
-  return stripUndefined({
-    bid_strategy,
-    bid_amount,
-    // Meta scales ROAS by 10,000.
-    bid_constraints:
-      roas_average_floor === undefined
-        ? undefined
-        : { roas_average_floor: Math.round(roas_average_floor * 10_000) },
-  });
+  if (roas_average_floor === undefined) return {};
+  // Meta scales ROAS by 10,000.
+  return {
+    bid_constraints: { roas_average_floor: Math.round(roas_average_floor * 10_000) },
+  };
 }
 
 export function registerAdSetTools(server: McpServer): void {
@@ -254,7 +251,7 @@ promoted_object by use case:
 
 Targeting: build it with build_targeting. Set advantage_audience to 1 or 0 explicitly whenever targeting has constraints. Leave placements unset for Advantage+ placements.`,
     {
-      account_id: z.string().describe("Ad account ID, with or without 'act_' prefix."),
+      account_id: ACCOUNT_ID,
       campaign_id: z.string(),
       name: z.string().min(1),
       optimization_goal: OPTIMIZATION_GOAL,
@@ -280,40 +277,34 @@ Targeting: build it with build_targeting. Set advantage_audience to 1 or 0 expli
       idempotency_key: IDEMPOTENCY_KEY,
       extra: EXTRA,
     },
-    async (args) => {
-      try {
-        const {
-          account_id,
-          advantage_audience,
-          roas_average_floor,
-          validate_only,
-          idempotency_key,
-          extra,
-          ...fields
-        } = args;
-        const actId = normalizeActId(account_id);
-        assertPromotedObject(fields.promoted_object);
-        const body = withValidateOnly(
-          {
-            ...stripUndefined(fields),
-            ...bidFields(args, true),
-            targeting: withAdvantageAudience(fields.targeting, advantage_audience),
-            ...extra,
-          },
-          validate_only,
-        );
-        const res = await graphFetch<AdSetCreateResponse>(`${actId}/adsets`, {
-          method: "POST",
-          body,
-          idempotencyKey: idempotency_key,
-        });
-        return ok(
-          validate_only ? { validated: true } : { id: res.id, status: args.status },
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async (args) => {
+      const {
+        account_id,
+        advantage_audience,
+        roas_average_floor,
+        validate_only,
+        idempotency_key,
+        extra,
+        ...fields
+      } = args;
+      const actId = normalizeActId(account_id);
+      assertPromotedObject(fields.promoted_object);
+      const body = withValidateOnly(
+        {
+          ...stripUndefined(fields),
+          ...bidConstraints(args, true),
+          targeting: withAdvantageAudience(fields.targeting, advantage_audience),
+          ...extra,
+        },
+        validate_only,
+      );
+      const res = await graphFetch<AdSetCreateResponse>(`${actId}/adsets`, {
+        method: "POST",
+        body,
+        idempotencyKey: idempotency_key,
+      });
+      return validate_only ? { validated: true } : { id: res.id, status: args.status };
+    }),
   );
 
   writeTool(
@@ -337,46 +328,35 @@ Changes to targeting, goal, bid or a large budget change can restart the learnin
       validate_only: VALIDATE_ONLY,
       extra: EXTRA,
     },
-    async (args) => {
-      try {
-        const {
-          adset_id,
-          extra,
-          advantage_audience,
-          roas_average_floor,
-          validate_only,
-          ...fields
-        } = args;
-        if (advantage_audience !== undefined && !fields.targeting) {
-          throw new MetaApiError({
-            message:
-              "advantage_audience needs `targeting` too: Meta replaces the whole targeting spec on update.",
-          });
-        }
-        assertPromotedObject(fields.promoted_object);
-        const body = {
-          ...stripUndefined(fields),
-          ...bidFields(args, false),
-          ...(fields.targeting && {
-            targeting: withAdvantageAudience(fields.targeting, advantage_audience),
-          }),
-          ...extra,
-        };
-        assertHasFields(body);
-        const res = await graphFetch<{ success?: boolean }>(adset_id, {
-          method: "POST",
-          body: withValidateOnly(body, validate_only),
-          repeatable: true,
+    run(async (args) => {
+      const {
+        adset_id,
+        extra,
+        advantage_audience,
+        roas_average_floor,
+        validate_only,
+        ...fields
+      } = args;
+      if (advantage_audience !== undefined && !fields.targeting) {
+        throw new MetaApiError({
+          message:
+            "advantage_audience needs `targeting` too: Meta replaces the whole targeting spec on update.",
         });
-        return ok({
-          adset_id,
-          success: res.success ?? true,
-          ...(validate_only && { validated: true }),
-        });
-      } catch (err) {
-        return fail(err);
       }
-    },
+      assertPromotedObject(fields.promoted_object);
+      const body = {
+        ...stripUndefined(fields),
+        ...bidConstraints(args, false),
+        ...(fields.targeting && {
+          targeting: withAdvantageAudience(fields.targeting, advantage_audience),
+        }),
+        ...extra,
+      };
+      return {
+        adset_id,
+        ...(await updateObject(adset_id, body, { validateOnly: validate_only })),
+      };
+    }),
   );
 
   registerStatusTool(server, {
@@ -401,22 +381,13 @@ Changes to targeting, goal, bid or a large budget change can restart the learnin
     idField: "adset_id",
   });
 
-  writeTool(
-    server,
-    "delete_adset",
-    "⚠️ WRITE OPERATION — Soft-delete an ad set. To stop delivery without losing it, use archive_adset instead.",
-    { adset_id: z.string() },
-    async ({ adset_id }) => {
-      try {
-        const res = await graphFetch<{ success?: boolean }>(adset_id, {
-          method: "DELETE",
-        });
-        return ok({ adset_id, deleted: res.success ?? true });
-      } catch (err) {
-        return fail(err);
-      }
-    },
-  );
+  registerDeleteTool(server, {
+    name: "delete_adset",
+    description:
+      "⚠️ WRITE OPERATION — Soft-delete an ad set. To stop delivery without losing it, use archive_adset instead.",
+    inputSchema: { adset_id: z.string() },
+    idField: "adset_id",
+  });
 
   writeTool(
     server,
@@ -429,28 +400,24 @@ Changes to targeting, goal, bid or a large budget change can restart the learnin
       campaign_id: z.string().optional().describe("Copy into another campaign."),
       rename_suffix: z.string().optional(),
     },
-    async (args) => {
-      try {
-        const body: Record<string, unknown> = {
-          deep_copy: args.deep_copy,
-          status_option: args.status_option,
-        };
-        if (args.campaign_id) body.campaign_id = args.campaign_id;
-        if (args.rename_suffix) {
-          body.rename_options = { rename_suffix: args.rename_suffix };
-        }
-        const res = await graphFetch<AdSetCopyResponse>(`${args.adset_id}/copies`, {
-          method: "POST",
-          body,
-        });
-        return ok({
-          source_adset_id: args.adset_id,
-          copied_adset_id: res.copied_adset_id,
-          ad_object_ids: res.ad_object_ids,
-        });
-      } catch (err) {
-        return fail(err);
+    run(async (args) => {
+      const body: Record<string, unknown> = {
+        deep_copy: args.deep_copy,
+        status_option: args.status_option,
+      };
+      if (args.campaign_id) body.campaign_id = args.campaign_id;
+      if (args.rename_suffix) {
+        body.rename_options = { rename_suffix: args.rename_suffix };
       }
-    },
+      const res = await graphFetch<AdSetCopyResponse>(`${args.adset_id}/copies`, {
+        method: "POST",
+        body,
+      });
+      return {
+        source_adset_id: args.adset_id,
+        copied_adset_id: res.copied_adset_id,
+        ad_object_ids: res.ad_object_ids,
+      };
+    }),
   );
 }

@@ -22,7 +22,7 @@ export class PiiError extends Error {
   }
 }
 
-export interface HashContext {
+interface HashContext {
   /** Raw or already-hashed ISO country. Drives US ZIP and state handling. */
   country?: string;
   /**
@@ -227,7 +227,7 @@ export function normalizeDob(value: string): string {
   return `${year}${String(month).padStart(2, "0")}${String(day).padStart(2, "0")}`;
 }
 
-export function normalizeDoby(value: string): string {
+function normalizeDoby(value: string): string {
   const v = value.trim();
   if (!v) return "";
   if (!/^\d{4}$/.test(v) || Number(v) < 1900 || Number(v) > new Date().getFullYear()) {
@@ -245,11 +245,11 @@ function twoDigits(field: string, value: string, max: number): string {
   return v.padStart(2, "0");
 }
 
-export function normalizeDobm(value: string): string {
+function normalizeDobm(value: string): string {
   return twoDigits("birth month", value, 12);
 }
 
-export function normalizeDobd(value: string): string {
+function normalizeDobd(value: string): string {
   return twoDigits("birth day", value, 31);
 }
 
@@ -357,17 +357,6 @@ function prepareCell(field: string, value: Cell | undefined, context: HashContex
     : hashField(field, text, context);
 }
 
-function rowContext(schema: string[], row: Cell[]): HashContext {
-  const country = row[schema.indexOf("COUNTRY")];
-  return { audience: true, country: country === undefined ? undefined : String(country) };
-}
-
-/** Prepare one row (aligned to `schema`), throwing on the first bad value. */
-export function hashRow(schema: string[], row: Cell[]): Cell[] {
-  const context = rowContext(schema, row);
-  return schema.map((field, i) => prepareCell(field, row[i], context));
-}
-
 export interface PreparedRows {
   data: Cell[][];
   /** Input indexes of rows left out. */
@@ -400,7 +389,11 @@ export function prepareRows(
       out.skippedRows.push(index);
       return;
     }
-    const context = rowContext(schema, row);
+    const country = row[schema.indexOf("COUNTRY")];
+    const context: HashContext = {
+      audience: true,
+      country: country === undefined ? undefined : String(country),
+    };
     let drop = false;
     const cells = schema.map((field, i): Cell => {
       try {

@@ -5,7 +5,8 @@ import { hashField, normalizeMadid, PiiError } from "@/services/pii";
 import { normalizeActId } from "@/utils/account-id";
 import { errorPayload } from "@/utils/errors";
 import { readTool, writeTool } from "@/utils/register-tool";
-import { fail, ok, stripUndefined } from "@/utils/tool-response";
+import { ACCOUNT_ID, ACTION_SOURCE, JSON_OBJECT } from "@/utils/schemas";
+import { fail, ok, run, stripUndefined } from "@/utils/tool-response";
 
 /**
  * Conversions API (CAPI) — server-side event ingestion + pixel reads.
@@ -59,18 +60,6 @@ const RAW_KEYS = new Set([
   "whatsapp_phone_number_id",
 ]);
 
-const ACTION_SOURCE = z.enum([
-  "email",
-  "website",
-  "phone_call",
-  "chat",
-  "physical_store",
-  "system_generated",
-  "business_messaging",
-  "other",
-  "app",
-]);
-
 const FLAG = z.union([z.boolean(), z.literal(0), z.literal(1)]);
 
 const APP_DATA = z.strictObject({
@@ -116,13 +105,10 @@ export const EVENT = z.strictObject({
   action_source: ACTION_SOURCE,
   event_source_url: z.url().optional().describe("Required for website."),
   referrer_url: z.string().optional(),
-  user_data: z
-    .record(z.string(), z.unknown())
-    .describe("Raw customer identifiers; see the tool description."),
-  custom_data: z
-    .record(z.string(), z.unknown())
-    .optional()
-    .describe("value, currency, content_ids, contents[], order_id, custom keys, ..."),
+  user_data: JSON_OBJECT.describe("Raw customer identifiers; see the tool description."),
+  custom_data: JSON_OBJECT.optional().describe(
+    "value, currency, content_ids, contents[], order_id, custom keys, ...",
+  ),
   app_data: APP_DATA.optional().describe("Required for app."),
   messaging_channel: z
     .enum(["messenger", "whatsapp", "instagram"])
@@ -150,7 +136,7 @@ export const EVENT = z.strictObject({
     })
     .optional()
     .describe("Links a delayed event to the earlier one it follows."),
-  attribution_data: z.record(z.string(), z.unknown()).optional(),
+  attribution_data: JSON_OBJECT.optional(),
   advanced_measurement_table: z.string().optional(),
   data_processing_options: z
     .array(z.string())
@@ -278,26 +264,22 @@ Needed per action_source:
       event: z.string().optional().describe("Only this event name."),
       event_source: z.string().optional().describe("Only events from this source."),
     },
-    async (args) => {
-      try {
-        const now = Math.floor(Date.now() / 1000);
-        const res = await graphFetch<{ data?: Array<Record<string, unknown>> }>(
-          `${args.pixel_id}/stats`,
-          {
-            params: {
-              aggregation: args.aggregation,
-              start_time: args.start_time ?? now - 86_400,
-              end_time: args.end_time ?? now,
-              event: args.event,
-              event_source: args.event_source,
-            },
+    run(async (args) => {
+      const now = Math.floor(Date.now() / 1000);
+      const res = await graphFetch<{ data?: Array<Record<string, unknown>> }>(
+        `${args.pixel_id}/stats`,
+        {
+          params: {
+            aggregation: args.aggregation,
+            start_time: args.start_time ?? now - 86_400,
+            end_time: args.end_time ?? now,
+            event: args.event,
+            event_source: args.event_source,
           },
-        );
-        return ok({ data: res.data ?? [] });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+        },
+      );
+      return { data: res.data ?? [] };
+    }),
   );
 
   readTool(
@@ -305,27 +287,23 @@ Needed per action_source:
     "list_pixels",
     "List Meta Pixels accessible from the ad account. Returns pixel IDs you can pass to send_conversion_events and read_pixel_events.",
     {
-      account_id: z.string().describe("Ad account ID, with or without 'act_' prefix."),
+      account_id: ACCOUNT_ID,
     },
-    async ({ account_id }) => {
-      try {
-        const res = await graphFetch<{
-          data?: Array<{ id: string; name?: string; code?: string }>;
-        }>(`${normalizeActId(account_id)}/adspixels`, {
-          params: { fields: "id,name,code,creation_time,last_fired_time", limit: 100 },
-        });
-        return ok({ data: res.data ?? [] });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ account_id }) => {
+      const res = await graphFetch<{
+        data?: Array<{ id: string; name?: string; code?: string }>;
+      }>(`${normalizeActId(account_id)}/adspixels`, {
+        params: { fields: "id,name,code,creation_time,last_fired_time", limit: 100 },
+      });
+      return { data: res.data ?? [] };
+    }),
   );
 }
 
 const MAX_REPORTED_ERRORS = 10;
 
 /** Prepare a batch, or throw one error listing each bad event by index. */
-export function prepareEvents(events: CapiEvent[]): Record<string, unknown>[] {
+function prepareEvents(events: CapiEvent[]): Record<string, unknown>[] {
   const errors: string[] = [];
   const prepared = events.map((event, i) => {
     try {

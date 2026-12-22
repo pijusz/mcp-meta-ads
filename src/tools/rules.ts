@@ -3,8 +3,10 @@ import { z } from "zod";
 import { graphFetch, graphPaginate } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
+import { registerDeleteTool, updateObject } from "@/utils/mutations";
 import { readTool, writeTool } from "@/utils/register-tool";
-import { assertHasFields, fail, ok, stripUndefined } from "@/utils/tool-response";
+import { ACCOUNT_ID, AFTER, assertExactlyOne, NUMERIC_ID } from "@/utils/schemas";
+import { run, stripUndefined } from "@/utils/tool-response";
 
 /** Automated rules: pause, notify or change budgets when conditions are met. */
 
@@ -12,9 +14,6 @@ const RULE_FIELDS =
   "id,name,status,evaluation_spec,execution_spec,schedule_spec,created_time,updated_time,disable_error_code";
 const HISTORY_FIELDS =
   "timestamp,is_manual,results,exception_code,exception_message,evaluation_spec,execution_spec";
-
-const ACCOUNT_ID = z.string().describe("Ad account ID, with or without 'act_'.");
-const RULE_ID = z.string().regex(/^\d+$/, "Expected a numeric ID");
 
 const OPERATOR = z.enum([
   "GREATER_THAN",
@@ -90,7 +89,7 @@ const SCHEDULE_SPEC = z.strictObject({
     .optional(),
 });
 
-export interface RuleInput {
+interface RuleInput {
   evaluation_spec?: z.infer<typeof EVALUATION_SPEC>;
   execution_spec?: z.infer<typeof EXECUTION_SPEC>;
   schedule_spec?: z.infer<typeof SCHEDULE_SPEC>;
@@ -105,9 +104,9 @@ const SCHEDULE_ONLY = [...NEEDS_CHANGE_SPEC, "ROTATE", "REBALANCE_BUDGET"];
 
 /**
  * Combinations Meta rejects. On an update only the specs being replaced are
- * present, so checks across specs run only when both are. Exported for tests.
+ * present, so checks across specs run only when both are.
  */
-export function ruleProblems(rule: RuleInput, isUpdate = false): string[] {
+function ruleProblems(rule: RuleInput, isUpdate = false): string[] {
   const out: string[] = [];
   const { evaluation_spec, execution_spec, schedule_spec } = rule;
   const evaluation = evaluation_spec?.evaluation_type;
@@ -184,19 +183,13 @@ export function registerRuleTools(server: McpServer): void {
     {
       account_id: ACCOUNT_ID,
       limit: z.number().int().min(1).max(100).default(25),
-      after: z.string().optional().describe("next_cursor from the previous page."),
+      after: AFTER,
     },
-    async ({ account_id, limit, after }) => {
-      try {
-        return ok(
-          await graphPaginate(`${normalizeActId(account_id)}/adrules_library`, {
-            params: { fields: RULE_FIELDS, limit, after },
-          }),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(({ account_id, limit, after }) =>
+      graphPaginate(`${normalizeActId(account_id)}/adrules_library`, {
+        params: { fields: RULE_FIELDS, limit, after },
+      }),
+    ),
   );
 
   writeTool(
@@ -220,18 +213,14 @@ evaluation_spec {evaluation_type:"SCHEDULE", filters:[{field:"entity_type",opera
       ),
       status: z.enum(["ENABLED", "DISABLED"]).default("DISABLED"),
     },
-    async ({ account_id, ...rule }) => {
-      try {
-        assertValidRule(rule);
-        const res = await graphFetch<{ id: string }>(
-          `${normalizeActId(account_id)}/adrules_library`,
-          { method: "POST", body: stripUndefined(rule) },
-        );
-        return ok({ rule_id: res.id, name: rule.name, status: rule.status });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ account_id, ...rule }) => {
+      assertValidRule(rule);
+      const res = await graphFetch<{ id: string }>(
+        `${normalizeActId(account_id)}/adrules_library`,
+        { method: "POST", body: stripUndefined(rule) },
+      );
+      return { rule_id: res.id, name: rule.name, status: rule.status };
+    }),
   );
 
   writeTool(
@@ -239,57 +228,38 @@ evaluation_spec {evaluation_type:"SCHEDULE", filters:[{field:"entity_type",opera
     "update_automated_rule",
     "⚠️ WRITE OPERATION — Update, enable or disable an automated rule. Each spec passed replaces the whole old one; shapes as in create_automated_rule.",
     {
-      rule_id: RULE_ID,
+      rule_id: NUMERIC_ID,
       name: z.string().min(1).optional(),
       evaluation_spec: EVALUATION_SPEC.optional(),
       execution_spec: EXECUTION_SPEC.optional(),
       schedule_spec: SCHEDULE_SPEC.optional(),
       status: z.enum(["ENABLED", "DISABLED"]).optional(),
     },
-    async ({ rule_id, ...changes }) => {
-      try {
-        const body = stripUndefined(changes);
-        assertHasFields(body);
-        assertValidRule(changes, true);
-        const res = await graphFetch<{ success?: boolean }>(rule_id, {
-          method: "POST",
-          body,
-          repeatable: true,
-        });
-        return ok({
-          rule_id,
-          updated: Object.keys(body),
-          success: res.success ?? true,
-        });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ rule_id, ...changes }) => {
+      assertValidRule(changes, true);
+      const body = stripUndefined(changes);
+      return {
+        rule_id,
+        updated: Object.keys(body),
+        ...(await updateObject(rule_id, body)),
+      };
+    }),
   );
 
-  writeTool(
-    server,
-    "delete_automated_rule",
-    "⚠️ WRITE OPERATION — Permanently delete an automated rule. To stop it temporarily, set status=DISABLED instead.",
-    { rule_id: RULE_ID },
-    async ({ rule_id }) => {
-      try {
-        const res = await graphFetch<{ success?: boolean }>(rule_id, {
-          method: "DELETE",
-        });
-        return ok({ rule_id, deleted: res.success ?? true });
-      } catch (err) {
-        return fail(err);
-      }
-    },
-  );
+  registerDeleteTool(server, {
+    name: "delete_automated_rule",
+    description:
+      "⚠️ WRITE OPERATION — Permanently delete an automated rule. To stop it temporarily, set status=DISABLED instead.",
+    inputSchema: { rule_id: NUMERIC_ID },
+    idField: "rule_id",
+  });
 
   readTool(
     server,
     "get_rule_history",
     "See what automated rules did, and why runs failed. Pass rule_id for one rule or account_id for all of them.",
     {
-      rule_id: RULE_ID.optional(),
+      rule_id: NUMERIC_ID.optional(),
       account_id: ACCOUNT_ID.optional(),
       object_id: z.string().optional().describe("Only runs that affected this object."),
       hide_no_changes: z
@@ -297,27 +267,17 @@ evaluation_spec {evaluation_type:"SCHEDULE", filters:[{field:"entity_type",opera
         .default(true)
         .describe("Skip runs that changed nothing."),
       limit: z.number().int().min(1).max(100).default(25),
-      after: z.string().optional().describe("next_cursor from the previous page."),
+      after: AFTER,
     },
-    async ({ rule_id, account_id, object_id, hide_no_changes, limit, after }) => {
-      try {
-        if (!rule_id === !account_id) {
-          throw new MetaApiError({
-            message: "Pass exactly one of rule_id or account_id.",
-          });
-        }
-        const path = rule_id
-          ? `${rule_id}/history`
-          : `${normalizeActId(account_id ?? "")}/adrules_history`;
-        const fields = rule_id ? HISTORY_FIELDS : `rule_id,${HISTORY_FIELDS}`;
-        return ok(
-          await graphPaginate(path, {
-            params: { fields, object_id, hide_no_changes, limit, after },
-          }),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ rule_id, account_id, object_id, hide_no_changes, limit, after }) => {
+      assertExactlyOne({ rule_id, account_id }, "rule_id", "account_id");
+      const path = rule_id
+        ? `${rule_id}/history`
+        : `${normalizeActId(account_id ?? "")}/adrules_history`;
+      const fields = rule_id ? HISTORY_FIELDS : `rule_id,${HISTORY_FIELDS}`;
+      return graphPaginate(path, {
+        params: { fields, object_id, hide_no_changes, limit, after },
+      });
+    }),
   );
 }

@@ -3,8 +3,10 @@ import { z } from "zod";
 import { graphFetch, graphPaginate } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
+import { updateObject } from "@/utils/mutations";
 import { readTool, writeTool } from "@/utils/register-tool";
-import { run, stripUndefined } from "@/utils/tool-response";
+import { ACCOUNT_ID, AFTER } from "@/utils/schemas";
+import { run } from "@/utils/tool-response";
 
 /** Value rule sets: bid more or less for some people or placements in one ad set. */
 
@@ -46,8 +48,7 @@ const RULE = z.strictObject({
 
 const RULES = z.array(RULE).min(1).max(10);
 
-/** Exported for tests. */
-export function toMetaRules(rules: z.infer<typeof RULES>) {
+function toMetaRules(rules: z.infer<typeof RULES>) {
   return rules.map(({ name, adjust_percent, criteria }) => {
     if (adjust_percent === 0) {
       throw new MetaApiError({ message: "adjust_percent can't be 0." });
@@ -89,12 +90,12 @@ export function registerValueRuleTools(server: McpServer): void {
     "list_value_rule_sets",
     "List an ad account's value rule sets with their rules.",
     {
-      account_id: z.string(),
-      cursor: z.string().optional().describe("next_cursor from the previous page."),
+      account_id: ACCOUNT_ID,
+      after: AFTER,
     },
-    run(({ account_id, cursor }) =>
+    run(({ account_id, after }) =>
       graphPaginate(`${normalizeActId(account_id)}/value_rule_set`, {
-        params: { fields: FIELDS, cursor },
+        params: { fields: FIELDS, after },
       }),
     ),
   );
@@ -106,7 +107,7 @@ export function registerValueRuleTools(server: McpServer): void {
 
 Example, bid 90% less on 65+: rules: [{ adjust_percent: -90, criteria: [{ type: 'AGE', values: ['65+'] }] }].
 Values: AGE '18-24', '25-34', '35-44', '45-54', '55-64', '65+'; GENDER MALE, FEMALE; OS_TYPE ANDROID, IOS; DEVICE_PLATFORM MOBILE, DESKTOP; PLACEMENT FB_FEED, FB_REELS, FB_STORIES, IG_FEED, IG_REELS, IG_STORIES, AUDIENCE_NETWORK; OMNI_CHANNEL WEBSITE, APP, INSTANT_FORM, PHONE_CALL; AUDIENCE_LABEL NEW_USERS, HIGH_VALUE, ENGAGED_USERS.`,
-    { account_id: z.string(), name: z.string().min(1), rules: RULES },
+    { account_id: ACCOUNT_ID, name: z.string().min(1), rules: RULES },
     run(async ({ account_id, name, rules }) => {
       const res = await graphFetch<{ id: string }>(
         `${normalizeActId(account_id)}/value_rule_set`,
@@ -126,11 +127,8 @@ Values: AGE '18-24', '25-34', '35-44', '45-54', '55-64', '65+'; GENDER MALE, FEM
       rules: RULES,
     },
     run(async ({ value_rule_set_id, name, rules }) => {
-      const res = await graphFetch<{ success?: boolean }>(value_rule_set_id, {
-        method: "POST",
-        body: { id: value_rule_set_id, name, rules: toMetaRules(rules) },
-      });
-      return stripUndefined({ value_rule_set_id, success: res.success ?? true });
+      const body = { id: value_rule_set_id, name, rules: toMetaRules(rules) };
+      return { value_rule_set_id, ...(await updateObject(value_rule_set_id, body)) };
     }),
   );
 

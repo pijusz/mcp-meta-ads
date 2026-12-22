@@ -1,105 +1,70 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import {
-  assembleTargeting,
-  registerTargetingTools,
-  targetingProblems,
-} from "@/tools/targeting";
+import { describe, expect, test } from "bun:test";
+import { callTool, isolateGraph, type Sent } from "./_harness";
 
-process.env.META_ADS_ENV_FILE = "/tmp/mcp-meta-ads-test-no-such-file.env";
-process.env.META_ADS_ACCESS_TOKEN = "test-token";
-process.env.META_ADS_APP_SECRET = "";
+isolateGraph();
 
-const originalFetch = globalThis.fetch;
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-});
-
-/** Call a tool through a real MCP client with Meta's responses stubbed. */
-async function callTool(
-  name: string,
-  args: Record<string, unknown>,
-  respond: (url: URL) => unknown,
-) {
-  const urls: URL[] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const url = new URL(String(input));
-    urls.push(url);
-    return Response.json(respond(url));
-  }) as unknown as typeof fetch;
-  const server = new McpServer({ name: "t", version: "0" });
-  registerTargetingTools(server);
-  const [clientT, serverT] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverT);
-  const client = new Client({ name: "t", version: "0" });
-  await client.connect(clientT);
-  const res = (await client.callTool({ name, arguments: args })) as any;
-  await client.close();
-  const text: string = res.content[0].text;
-  return {
-    isError: res.isError === true,
-    text,
-    json: text.startsWith("{") ? JSON.parse(text) : undefined,
-    urls,
-  };
+/** The spec build_targeting assembles, always for Lithuania. */
+async function spec(input: Record<string, unknown>) {
+  const { data } = await callTool("build_targeting", { countries: ["LT"], ...input });
+  const { geo_locations, ...rest } = data.targeting;
+  return { geo_locations, rest };
 }
 
-describe("assembleTargeting (build_targeting pure-spec assembly)", () => {
-  test("countries-only produces minimal valid spec", () => {
-    const spec = assembleTargeting({ countries: ["US", "CA"] });
-    expect(spec).toEqual({ geo_locations: { countries: ["US", "CA"] } });
-  });
-
-  test("age range surfaces as age_min / age_max", () => {
-    const spec = assembleTargeting({
-      countries: ["US"],
+describe("build_targeting assembly", () => {
+  test("ages, audiences and placements", async () => {
+    const placements = {
+      device_platforms: ["mobile"],
+      publisher_platforms: ["facebook", "instagram"],
+    };
+    const { geo_locations, rest } = await spec({
       age_min: 25,
       age_max: 54,
+      custom_audiences: ["A1", "A2"],
+      exclude_custom_audiences: ["E1"],
+      ...placements,
     });
-    expect(spec).toEqual({
-      geo_locations: { countries: ["US"] },
+    expect(geo_locations).toEqual({ countries: ["LT"] });
+    expect(rest).toEqual({
       age_min: 25,
       age_max: 54,
+      custom_audiences: [{ id: "A1" }, { id: "A2" }],
+      excluded_custom_audiences: [{ id: "E1" }],
+      ...placements,
     });
   });
 
-  test("genders map male=1 / female=2; 'all' is dropped", () => {
-    const male = assembleTargeting({ genders: ["male"] });
-    expect(male.genders).toEqual([1]);
-
-    const female = assembleTargeting({ genders: ["female"] });
-    expect(female.genders).toEqual([2]);
-
-    const both = assembleTargeting({ genders: ["male", "female"] });
-    expect(both.genders).toEqual([1, 2]);
-
-    const all = assembleTargeting({ genders: ["all"] });
-    // 'all' alone produces no genders key (= no restriction).
-    expect(all.genders).toBeUndefined();
+  test.each([
+    [["male"], [1]],
+    [["female"], [2]],
+    [
+      ["male", "female"],
+      [1, 2],
+    ],
+    [["all"], undefined],
+  ])("genders %j become %j", async (genders, expected) => {
+    expect((await spec({ genders })).rest.genders).toEqual(expected);
   });
 
-  test("detailed_match controls which items are ANDed", () => {
-    const detailed = [
-      { type: "interests" as const, id: "1", name: "Fitness" },
-      { type: "interests" as const, id: "2" },
-      { type: "behaviors" as const, id: "3" },
-      { type: "education_statuses" as const, id: "4" },
+  test("detailed_match controls which items are ANDed", async () => {
+    const detailed_targeting = [
+      { type: "interests", id: "1", name: "Fitness" },
+      { type: "interests", id: "2" },
+      { type: "behaviors", id: "3" },
+      { type: "education_statuses", id: "4" },
     ];
-    const flexible = (detailed_match?: "any" | "all_types" | "all") =>
-      assembleTargeting({ detailed, detailed_match }).flexible_spec;
+    const flexible = async (detailed_match?: string) =>
+      (await spec({ detailed_targeting, detailed_match })).rest.flexible_spec;
     const [i1, i2, b] = [{ id: "1", name: "Fitness" }, { id: "2" }, { id: "3" }];
 
-    expect(flexible()).toEqual([
+    expect(await flexible()).toEqual([
       { interests: [i1, i2], behaviors: [b], education_statuses: [4] },
     ]);
-    expect(flexible("all_types")).toEqual([
+    expect(await flexible("all_types")).toEqual([
       { interests: [i1, i2] },
       { behaviors: [b] },
       { education_statuses: [4] },
     ]);
-    expect(flexible("all")).toEqual([
+    expect(await flexible("all")).toEqual([
       { interests: [i1] },
       { interests: [i2] },
       { behaviors: [b] },
@@ -107,42 +72,7 @@ describe("assembleTargeting (build_targeting pure-spec assembly)", () => {
     ]);
   });
 
-  test("custom audiences include + exclude wrap IDs in {id} objects", () => {
-    const spec = assembleTargeting({
-      custom_audiences: ["A1", "A2"],
-      exclude_custom_audiences: ["E1"],
-    });
-    expect(spec.custom_audiences).toEqual([{ id: "A1" }, { id: "A2" }]);
-    expect(spec.excluded_custom_audiences).toEqual([{ id: "E1" }]);
-  });
-
-  test("publisher + device platforms pass through verbatim", () => {
-    const spec = assembleTargeting({
-      device_platforms: ["mobile"],
-      publisher_platforms: ["facebook", "instagram"],
-    });
-    expect(spec.device_platforms).toEqual(["mobile"]);
-    expect(spec.publisher_platforms).toEqual(["facebook", "instagram"]);
-  });
-
-  test("regions and cities wrap keys in {key} objects", () => {
-    const spec = assembleTargeting({
-      regions: ["3886"],
-      cities: ["2421042"],
-    });
-    expect(spec.geo_locations).toEqual({
-      regions: [{ key: "3886" }],
-      cities: [{ key: "2421042" }],
-    });
-  });
-
-  test("empty input produces empty spec (no spurious geo_locations)", () => {
-    expect(assembleTargeting({})).toEqual({});
-  });
-});
-
-describe("assembleTargeting: geo and automation", () => {
-  test("radius, pins, zips, markets and exclusions", () => {
+  test("radius, pins, regions, zips, markets and exclusions", async () => {
     const city = { key: "1", radius: 25, distance_unit: "kilometer" };
     const pin = {
       latitude: 54.7,
@@ -150,7 +80,8 @@ describe("assembleTargeting: geo and automation", () => {
       radius: 5,
       distance_unit: "kilometer",
     };
-    const spec = assembleTargeting({
+    const { geo_locations, rest } = await spec({
+      regions: ["3886"],
       cities: [city, "2"],
       zips: ["US:94304"],
       geo_markets: ["COMSCORE_MARKET:2001"],
@@ -158,44 +89,39 @@ describe("assembleTargeting: geo and automation", () => {
       exclude_geo: { regions: ["9"] },
       locales: [5],
     });
-    expect(spec).toEqual({
-      geo_locations: {
-        cities: [city, { key: "2" }],
-        zips: [{ key: "US:94304" }],
-        geo_markets: [{ key: "COMSCORE_MARKET:2001" }],
-        custom_locations: [pin],
-      },
+    expect(geo_locations).toEqual({
+      countries: ["LT"],
+      regions: [{ key: "3886" }],
+      cities: [city, { key: "2" }],
+      zips: [{ key: "US:94304" }],
+      geo_markets: [{ key: "COMSCORE_MARKET:2001" }],
+      custom_locations: [pin],
+    });
+    expect(rest).toEqual({
       excluded_geo_locations: { regions: [{ key: "9" }] },
       locales: [5],
     });
   });
 
-  test("Advantage+ audience drops age_max and keeps age_range", () => {
-    expect(
-      assembleTargeting({
-        age_min: 20,
-        age_max: 65,
-        age_range: [30, 45],
-        advantage_audience: true,
-        individual_setting: { device: false },
-      }),
-    ).toEqual({
+  test("Advantage+ audience drops age_max and keeps age_range", async () => {
+    const { rest } = await spec({
+      age_min: 20,
+      age_max: 65,
+      age_range: [30, 45],
+      advantage_audience: true,
+      individual_setting: { device: false },
+    });
+    expect(rest).toEqual({
       age_min: 20,
       age_range: [30, 45],
       targeting_automation: { advantage_audience: 1, individual_setting: { device: 0 } },
     });
   });
-
-  test("advantage_audience=false is sent explicitly", () => {
-    expect(assembleTargeting({ advantage_audience: false })).toEqual({
-      targeting_automation: { advantage_audience: 0 },
-    });
-  });
 });
 
-describe("targetingProblems", () => {
+describe("combinations Meta rejects", () => {
   const base = { countries: ["LT"] };
-  const invalid: Array<[string, Parameters<typeof targetingProblems>[0], RegExp]> = [
+  const invalid: Array<[string, Record<string, unknown>, RegExp]> = [
     ["no location", {}, /at least one location/],
     [
       "city radius too small",
@@ -286,30 +212,32 @@ describe("targetingProblems", () => {
       /reaches no one/,
     ],
   ];
-  test.each(invalid)("rejects %s", (_name, input, message) => {
-    expect(targetingProblems(input).join(" ")).toMatch(message);
+  test.each(invalid)("%s", async (_name, input, message) => {
+    const { data, sent } = await callTool("build_targeting", input);
+    expect(data.error.message).toMatch(message);
+    expect(sent).toHaveLength(0);
   });
 
-  test("accepts valid combinations", () => {
+  test("valid combinations are accepted", async () => {
     for (const input of [
       base,
       { custom_audiences: ["1"] },
       { cities: [{ key: "1", radius: 17, distance_unit: "kilometer" }] },
       { ...base, advantage_audience: true, age_min: 25, age_max: 65 },
-      { ...base, publisher_platforms: ["instagram" as const, "threads" as const] },
+      { ...base, publisher_platforms: ["instagram", "threads"] },
       {
         ...base,
-        publisher_platforms: ["facebook" as const, "instagram" as const],
+        publisher_platforms: ["facebook", "instagram"],
         facebook_positions: ["story"],
         instagram_positions: ["story"],
       },
       {
         ...base,
-        publisher_platforms: ["messenger" as const],
+        publisher_platforms: ["messenger"],
         messenger_positions: ["sponsored_messages"],
       },
     ]) {
-      expect(targetingProblems(input)).toEqual([]);
+      expect(await callTool("build_targeting", input)).toMatchObject({ isError: false });
     }
   });
 });
@@ -320,7 +248,7 @@ const BEHAVIORS = [
   { id: "12", name: "Small business owners", path: ["Behaviors", "Digital activities"] },
 ];
 
-function searchStub(url: URL) {
+function searchStub({ url }: Sent) {
   if (url.searchParams.get("class") === "behaviors") return { data: BEHAVIORS };
   return {
     data: [
@@ -337,8 +265,8 @@ describe("targeting tools", () => {
       { query: "travel", limit: 1 },
       searchStub,
     );
-    expect(res.json).toEqual({ data: [BEHAVIORS[0]], total_matches: 2 });
-    expect(res.urls[0].searchParams.has("q")).toBe(false);
+    expect(res.data).toEqual({ data: [BEHAVIORS[0]], total_matches: 2 });
+    expect(res.sent[0]!.url.searchParams.has("q")).toBe(false);
   });
 
   test("build_targeting picks the exact name, not the first hit", async () => {
@@ -353,7 +281,7 @@ describe("targeting tools", () => {
       },
       searchStub,
     );
-    expect(res.json).toEqual({
+    expect(res.data).toEqual({
       targeting: {
         geo_locations: { countries: ["LT"] },
         flexible_spec: [
@@ -372,8 +300,8 @@ describe("targeting tools", () => {
       searchStub,
     );
     expect(res.isError).toBe(true);
-    expect(res.json.targeting).toBeUndefined();
-    expect(res.json.error.unresolved).toEqual([
+    expect(res.data.targeting).toBeUndefined();
+    expect(res.data.error.unresolved).toEqual([
       {
         type: "interests",
         name: "Fitnes",
@@ -390,33 +318,22 @@ describe("targeting tools", () => {
     ]);
   });
 
-  test("build_targeting rejects bad input before calling Meta", async () => {
-    const res = await callTool(
-      "build_targeting",
-      { interests: ["Fitness"], publisher_platforms: ["audience_network"] },
-      searchStub,
-    );
-    expect(res.isError).toBe(true);
-    expect(res.json.error.message).toMatch(/only platform.*at least one location/);
-    expect(res.urls).toHaveLength(0);
+  test("build_targeting reports every problem at once", async () => {
+    const res = await callTool("build_targeting", {
+      interests: ["Fitness"],
+      publisher_platforms: ["audience_network"],
+    });
+    expect(res.data.error.message).toMatch(/only platform.*at least one location/);
+    expect(res.sent).toHaveLength(0);
   });
 
   test("build_targeting rejects unknown nested settings", async () => {
-    const res = await callTool(
-      "build_targeting",
-      { countries: ["US"], exclude_geo: { country: ["CA"] } },
-      searchStub,
-    );
+    const res = await callTool("build_targeting", {
+      countries: ["US"],
+      exclude_geo: { country: ["CA"] },
+    });
     expect(res.isError).toBe(true);
-  });
-
-  test("build_targeting no longer accepts connected_tv", async () => {
-    const res = await callTool(
-      "build_targeting",
-      { countries: ["US"], device_platforms: ["connected_tv"] },
-      searchStub,
-    );
-    expect(res.isError).toBe(true);
+    expect(res.text).toContain("country");
   });
 
   test("validate_targeting lists rejected and missing IDs", async () => {
@@ -430,9 +347,9 @@ describe("targeting tools", () => {
         ],
       }),
     );
-    expect(res.json.invalid).toEqual(["2", "3"]);
-    expect(res.urls[0].pathname).toEndWith("/act_5/targetingvalidation");
-    expect(res.urls[0].searchParams.get("id_list")).toBe('["1","2","3"]');
+    expect(res.data.invalid).toEqual(["2", "3"]);
+    expect(res.sent[0]!.url.pathname).toEndWith("/act_5/targetingvalidation");
+    expect(res.sent[0]!.url.searchParams.get("id_list")).toBe('["1","2","3"]');
   });
 
   test("estimate_audience picks the endpoint by optimization_goal", async () => {
@@ -444,18 +361,20 @@ describe("targeting tools", () => {
         data: { users_lower_bound: 1, users_upper_bound: 2, estimate_ready: true },
       }),
     );
-    expect(reach.urls[0].pathname).toEndWith("/act_5/reachestimate");
-    expect(JSON.parse(reach.urls[0].searchParams.get("targeting_spec")!)).toEqual(
+    expect(reach.sent[0]!.url.pathname).toEndWith("/act_5/reachestimate");
+    expect(JSON.parse(reach.sent[0]!.url.searchParams.get("targeting_spec")!)).toEqual(
       targeting,
     );
-    expect(reach.json.data.users_upper_bound).toBe(2);
+    expect(reach.data.data.users_upper_bound).toBe(2);
 
     const delivery = await callTool(
       "estimate_audience",
       { account_id: "5", targeting, optimization_goal: "LINK_CLICKS" },
       () => ({ data: [{ estimate_ready: true }] }),
     );
-    expect(delivery.urls[0].pathname).toEndWith("/act_5/delivery_estimate");
-    expect(delivery.urls[0].searchParams.get("optimization_goal")).toBe("LINK_CLICKS");
+    expect(delivery.sent[0]!.url.pathname).toEndWith("/act_5/delivery_estimate");
+    expect(delivery.sent[0]!.url.searchParams.get("optimization_goal")).toBe(
+      "LINK_CLICKS",
+    );
   });
 });

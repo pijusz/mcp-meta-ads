@@ -9,7 +9,8 @@ import {
 } from "@/services/insights";
 import { normalizeActId } from "@/utils/account-id";
 import { readTool } from "@/utils/register-tool";
-import { fail, ok } from "@/utils/tool-response";
+import { ACCOUNT_ID, AFTER, JSON_OBJECT } from "@/utils/schemas";
+import { fail, ok, run } from "@/utils/tool-response";
 import { rowsToTsv } from "@/utils/tsv";
 
 const LEVEL = z.enum(["account", "campaign", "adset", "ad"]);
@@ -21,7 +22,6 @@ const LIMIT = z
   .max(5000)
   .optional()
   .describe("Maximum rows. Default 500; next_cursor is returned when more exist.");
-const AFTER = z.string().optional().describe("next_cursor from the previous call.");
 const COMPACT = z
   .boolean()
   .optional()
@@ -58,7 +58,7 @@ export function registerInsightsTools(server: McpServer): void {
     "run_insights",
     DESCRIPTION,
     {
-      account_id: z.string().describe("Ad account ID, with or without 'act_' prefix."),
+      account_id: ACCOUNT_ID,
       level: LEVEL.optional().describe("Aggregation level. Default: campaign."),
       fields: z
         .array(z.string())
@@ -102,7 +102,7 @@ export function registerInsightsTools(server: McpServer): void {
           "Adds a column per window: 1d_click, 7d_click, 28d_click, 1d_view, 1d_ev, incrementality.",
         ),
       filtering: z
-        .array(z.record(z.string(), z.unknown()))
+        .array(JSON_OBJECT)
         .optional()
         .describe(
           "Server-side row filters, e.g. [{field:'campaign.name', operator:'CONTAIN', value:'Brand'}]",
@@ -150,15 +150,6 @@ export function registerInsightsTools(server: McpServer): void {
         .string()
         .describe("Report run ID from a prior async insights call."),
     },
-    async ({ report_run_id }) => {
-      try {
-        const status = await getInsightsJobStatus(report_run_id);
-        return {
-          content: [{ type: "text", text: JSON.stringify(status, null, 2) }],
-        };
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(({ report_run_id }) => getInsightsJobStatus(report_run_id)),
   );
 }

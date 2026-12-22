@@ -3,7 +3,8 @@ import { z } from "zod";
 import { graphPaginate } from "@/services/meta-graph-api";
 import { MetaApiError } from "@/utils/errors";
 import { readTool } from "@/utils/register-tool";
-import { fail, ok } from "@/utils/tool-response";
+import { AFTER } from "@/utils/schemas";
+import { run } from "@/utils/tool-response";
 
 /**
  * Business Manager asset browsing.
@@ -19,8 +20,6 @@ import { fail, ok } from "@/utils/tool-response";
 
 const OWNERSHIP = z.enum(["OWNED", "CLIENT", "BOTH"]).default("OWNED");
 
-const AFTER = z.string().optional().describe("next_cursor from the previous page.");
-
 export function registerBusinessTools(server: McpServer): void {
   readTool(
     server,
@@ -30,21 +29,15 @@ export function registerBusinessTools(server: McpServer): void {
       limit: z.number().int().min(1).max(100).default(50),
       after: AFTER,
     },
-    async ({ limit, after }) => {
-      try {
-        return ok(
-          await graphPaginate("me/businesses", {
-            params: {
-              fields: "id,name,primary_page,verification_status,timezone_id",
-              limit,
-              after,
-            },
-          }),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(({ limit, after }) =>
+      graphPaginate("me/businesses", {
+        params: {
+          fields: "id,name,primary_page,verification_status,timezone_id",
+          limit,
+          after,
+        },
+      }),
+    ),
   );
 
   readTool(
@@ -57,22 +50,16 @@ export function registerBusinessTools(server: McpServer): void {
       limit: z.number().int().min(1).max(100).default(100),
       after: AFTER,
     },
-    async ({ business_id, ownership, limit, after }) => {
-      try {
-        return ok(
-          await fetchBmEdges(
-            business_id,
-            "ad_accounts",
-            ownership,
-            "id,account_id,name,account_status",
-            limit,
-            after,
-          ),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(({ business_id, ownership, limit, after }) =>
+      fetchBmEdges(
+        business_id,
+        "ad_accounts",
+        ownership,
+        "id,account_id,name,account_status",
+        limit,
+        after,
+      ),
+    ),
   );
 
   readTool(
@@ -85,22 +72,9 @@ export function registerBusinessTools(server: McpServer): void {
       limit: z.number().int().min(1).max(100).default(100),
       after: AFTER,
     },
-    async ({ business_id, ownership, limit, after }) => {
-      try {
-        return ok(
-          await fetchBmEdges(
-            business_id,
-            "pages",
-            ownership,
-            "id,name,category",
-            limit,
-            after,
-          ),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(({ business_id, ownership, limit, after }) =>
+      fetchBmEdges(business_id, "pages", ownership, "id,name,category", limit, after),
+    ),
   );
 
   readTool(
@@ -113,22 +87,16 @@ export function registerBusinessTools(server: McpServer): void {
       limit: z.number().int().min(1).max(100).default(100),
       after: AFTER,
     },
-    async ({ business_id, ownership, limit, after }) => {
-      try {
-        return ok(
-          await fetchBmEdges(
-            business_id,
-            "pixels",
-            ownership,
-            "id,name,code,last_fired_time",
-            limit,
-            after,
-          ),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(({ business_id, ownership, limit, after }) =>
+      fetchBmEdges(
+        business_id,
+        "pixels",
+        ownership,
+        "id,name,code,last_fired_time",
+        limit,
+        after,
+      ),
+    ),
   );
 
   readTool(
@@ -140,17 +108,11 @@ export function registerBusinessTools(server: McpServer): void {
       limit: z.number().int().min(1).max(100).default(50),
       after: AFTER,
     },
-    async ({ business_id, limit, after }) => {
-      try {
-        return ok(
-          await graphPaginate(`${business_id}/system_users`, {
-            params: { fields: "id,name,role", limit, after },
-          }),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(({ business_id, limit, after }) =>
+      graphPaginate(`${business_id}/system_users`, {
+        params: { fields: "id,name,role", limit, after },
+      }),
+    ),
   );
 }
 
@@ -161,9 +123,8 @@ export function registerBusinessTools(server: McpServer): void {
  * "owned=<cursor>&client=<cursor>"; an edge missing from it is exhausted.
  *
  * With BOTH, `limit` applies per edge and duplicates are removed within a page.
- * Exported for unit testing.
  */
-export async function fetchBmEdges<T extends { id: string }>(
+async function fetchBmEdges<T extends { id: string }>(
   businessId: string,
   edgeBase: "ad_accounts" | "pages" | "pixels",
   ownership: "OWNED" | "CLIENT" | "BOTH",

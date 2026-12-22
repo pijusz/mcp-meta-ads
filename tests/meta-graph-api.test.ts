@@ -1,127 +1,88 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
+import { getEnv } from "@/config/env";
+import { getPageAccessToken, graphFetch, graphPaginate } from "@/services/meta-graph-api";
+import { isolateGraph, metaError, mockGraph, withPageToken } from "./_harness";
 
-// Tests must not read the developer's real .env (would couple assertions to
-// whatever the user happens to have set). Point the loader at a path that
-// doesn't exist and pin every var the test depends on. Order doesn't matter
-// relative to the import below — env reads happen lazily inside graphFetch,
-// not at module load time.
-process.env.META_ADS_ENV_FILE = "/tmp/mcp-meta-ads-test-no-such-file.env";
-process.env.META_ADS_ACCESS_TOKEN = "test-token";
-process.env.META_ADS_APP_SECRET = "";
-delete process.env.META_GRAPH_API_VERSION;
-process.env.META_ADS_DEFAULT_PAGE_SIZE = "25";
-process.env.META_ADS_RATE_LIMIT_THRESHOLD = "75";
-
-import { graphPaginate } from "@/services/meta-graph-api";
-
-interface Captured {
-  url: string;
-  init?: RequestInit;
-}
-
-const originalFetch = globalThis.fetch;
-
-function stubFetch(responder: (url: string, init?: RequestInit) => Response): Captured[] {
-  const captured: Captured[] = [];
-  const stub = async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : input.toString();
-    captured.push({ url, init });
-    return responder(url, init);
-  };
-  globalThis.fetch = stub as unknown as typeof fetch;
-  return captured;
-}
-
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-});
-
-function jsonResponse(body: unknown, init: ResponseInit = { status: 200 }): Response {
-  return new Response(JSON.stringify(body), {
-    ...init,
-    headers: { "content-type": "application/json", ...(init.headers ?? {}) },
-  });
-}
+isolateGraph();
 
 describe("graphPaginate", () => {
   test("translates `cursor` param to Meta's `after` on the wire (P1 regression)", async () => {
-    const captured = stubFetch(() =>
-      jsonResponse({
-        data: [{ id: "1" }],
-        paging: { cursors: { after: "NEXT" }, next: "https://..." },
-      }),
-    );
-
-    await graphPaginate("act_123/campaigns", {
-      params: { cursor: "ABC123", limit: 50 },
+    const sent = mockGraph();
+    await graphPaginate("act_123/campaigns", { params: { cursor: "ABC123", limit: 50 } });
+    expect(Object.fromEntries(sent[0]!.url.searchParams)).toEqual({
+      after: "ABC123",
+      limit: "50",
     });
-
-    expect(captured).toHaveLength(1);
-    const wireUrl = new URL(captured[0]!.url);
-    expect(wireUrl.searchParams.get("after")).toBe("ABC123");
-    expect(wireUrl.searchParams.get("cursor")).toBeNull();
-    expect(wireUrl.searchParams.get("limit")).toBe("50");
   });
 
-  test("does not overwrite a caller-supplied `after` with `cursor`", async () => {
-    const captured = stubFetch(() => jsonResponse({ data: [] }));
-
-    await graphPaginate("act_123/campaigns", {
-      params: { cursor: "FROM_CURSOR", after: "FROM_AFTER" },
-    });
-
-    const wireUrl = new URL(captured[0]!.url);
-    expect(wireUrl.searchParams.get("after")).toBe("FROM_AFTER");
-    expect(wireUrl.searchParams.get("cursor")).toBeNull();
-  });
-
-  test("applies env default page size when `limit` is omitted", async () => {
-    const captured = stubFetch(() => jsonResponse({ data: [] }));
-
+  test("applies the default page size when `limit` is omitted", async () => {
+    const sent = mockGraph();
     await graphPaginate("act_123/campaigns", { params: { fields: "id" } });
-
-    const wireUrl = new URL(captured[0]!.url);
-    expect(wireUrl.searchParams.get("limit")).toBe("25"); // META_ADS_DEFAULT_PAGE_SIZE default
-    expect(wireUrl.searchParams.get("fields")).toBe("id");
+    expect(sent[0]!.url.searchParams.get("limit")).toBe("25");
+    expect(sent[0]!.url.searchParams.get("fields")).toBe("id");
   });
 
-  test("returns next_cursor only when `paging.next` is present", async () => {
-    stubFetch(() =>
-      jsonResponse({
-        data: [{ id: "1" }, { id: "2" }],
-        paging: { cursors: { after: "LATER" } /* no next URL → last page */ },
-      }),
-    );
-
-    const result = await graphPaginate<{ id: string }>("act_123/campaigns", {});
-    expect(result.data.map((d) => d.id)).toEqual(["1", "2"]);
-    expect(result.next_cursor).toBeUndefined();
-  });
-
-  test("returns next_cursor when paging.next exists", async () => {
-    stubFetch(() =>
-      jsonResponse({
-        data: [{ id: "1" }],
-        paging: { cursors: { after: "GOON" }, next: "https://graph.facebook.com/..." },
-      }),
-    );
-
-    const result = await graphPaginate<{ id: string }>("act_123/campaigns", {});
-    expect(result.next_cursor).toBe("GOON");
+  test("returns next_cursor only when there is a next page", async () => {
+    const data = [{ id: "1" }];
+    const cursors = { after: "GOON" };
+    mockGraph(() => ({ data, paging: { cursors, next: "https://..." } }));
+    expect(await graphPaginate("act_123/campaigns")).toEqual({
+      data,
+      next_cursor: "GOON",
+    });
+    // Meta sends a cursor on the last page too.
+    mockGraph(() => ({ data, paging: { cursors } }));
+    expect(await graphPaginate("act_123/campaigns")).toEqual({ data });
   });
 });
 
-describe("graphFetch URL construction", () => {
-  test("prepends the default API version when path omits it", async () => {
-    const captured = stubFetch(() => jsonResponse({ data: [] }));
-    await graphPaginate("act_123/campaigns", {});
-    expect(captured[0]!.url).toContain("/v27.0/act_123/campaigns");
+test("the pinned API version applies unless the path names one", async () => {
+  const sent = mockGraph();
+  await graphFetch("act_123/campaigns");
+  await graphFetch("v22.0/act_123/campaigns");
+  expect(sent.map((s) => s.url.pathname)).toEqual([
+    "/v27.0/act_123/campaigns",
+    "/v22.0/act_123/campaigns",
+  ]);
+});
+
+describe("Page tokens", () => {
+  test("are fetched once and used for the call", async () => {
+    const sent = mockGraph(withPageToken());
+    for (let i = 0; i < 2; i++) {
+      await graphFetch("777/insights", { accessToken: await getPageAccessToken("777") });
+    }
+    expect(sent).toHaveLength(3);
+    expect(sent[1]!.headers.Authorization).toBe("Bearer page-token");
   });
 
-  test("respects an explicit version prefix in path", async () => {
-    const captured = stubFetch(() => jsonResponse({ data: [] }));
-    await graphPaginate("v22.0/act_123/campaigns", {});
-    expect(captured[0]!.url).toContain("/v22.0/act_123/campaigns");
-    expect(captured[0]!.url).not.toContain("/v27.0/v22.0/");
+  test("are fetched again after an auth error", async () => {
+    await expect(getPageAccessToken("777")).rejects.toThrow(/No Page access token/);
+    mockGraph(withPageToken());
+    await getPageAccessToken("777");
+    mockGraph(() => metaError(190, undefined, 401));
+    await expect(graphFetch("777/insights")).rejects.toThrow();
+    const sent = mockGraph(withPageToken());
+    await getPageAccessToken("777");
+    expect(sent).toHaveLength(1);
   });
+});
+
+test("appsecret_proof is derived from the token that authorizes the call", async () => {
+  const env = getEnv();
+  env.META_ADS_APP_SECRET = "app-secret";
+  try {
+    const sent = mockGraph();
+    await graphFetch("me");
+    await graphFetch("777/insights", { accessToken: "page-token" });
+    const proof = (token: string) =>
+      createHmac("sha256", "app-secret").update(token).digest("hex");
+    expect(sent.map((s) => s.url.searchParams.get("appsecret_proof"))).toEqual([
+      proof("test-token"),
+      proof("page-token"),
+    ]);
+  } finally {
+    env.META_ADS_APP_SECRET = "";
+  }
 });

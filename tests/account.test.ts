@@ -1,61 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { cacheClear } from "@/services/cache";
-import { accountIssues, registerAccountTools } from "@/tools/account";
+import { describe, expect, test } from "bun:test";
+import { callTool, isolateGraph, json, mockGraph } from "./_harness";
 
-process.env.META_ADS_ENV_FILE = "/tmp/mcp-meta-ads-test-no-such-file.env";
-process.env.META_ADS_ACCESS_TOKEN = "test-token";
-process.env.META_ADS_APP_SECRET = "";
-
-interface Request {
-  method: string;
-  url: URL;
-  token: string | null;
-  body: any;
-}
-
-const originalFetch = globalThis.fetch;
-beforeEach(cacheClear);
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-});
-
-/** Call a tool through a real MCP client with Meta's responses stubbed. */
-async function callTool(
-  name: string,
-  args: Record<string, unknown>,
-  respond: (req: Request) => unknown = () => ({ data: [] }),
-) {
-  const requests: Request[] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const req: Request = {
-      method: init?.method ?? "GET",
-      url: new URL(String(input)),
-      token: new Headers(init?.headers).get("authorization"),
-      body: init?.body ? JSON.parse(String(init.body)) : undefined,
-    };
-    requests.push(req);
-    const out = respond(req);
-    return out instanceof Response ? out : Response.json(out);
-  }) as unknown as typeof fetch;
-  const server = new McpServer({ name: "t", version: "0" });
-  registerAccountTools(server);
-  const [clientT, serverT] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverT);
-  const client = new Client({ name: "t", version: "0" });
-  await client.connect(clientT);
-  const res = (await client.callTool({ name, arguments: args })) as any;
-  await client.close();
-  const text: string = res.content[0].text;
-  return {
-    isError: res.isError === true,
-    text,
-    json: text.startsWith("{") ? JSON.parse(text) : undefined,
-    requests,
-  };
-}
+isolateGraph();
 
 describe("get_account_health", () => {
   test("names the codes and summarises issues", async () => {
@@ -67,24 +13,23 @@ describe("get_account_health", () => {
       spend_cap: "1000",
       funding_source: "9",
     }));
-    expect(res.json).toMatchObject({
+    expect(res.data).toMatchObject({
       account_status_name: "DISABLED",
       disable_reason_name: "RISK_PAYMENT",
     });
-    expect(res.json.issues).toHaveLength(3);
+    expect(res.data.issues).toHaveLength(3);
   });
 
-  test("a healthy account has no issues; spend_cap 0 means no limit", () => {
-    expect(
-      accountIssues({
-        account_status: 1,
-        disable_reason: 0,
-        amount_spent: "1000",
-        spend_cap: "0",
-        funding_source: "9",
-        failed_delivery_checks: [],
-      }),
-    ).toEqual([]);
+  test("a healthy account has no issues; spend_cap 0 means no limit", async () => {
+    const res = await callTool("get_account_health", { account_id: "5" }, () => ({
+      account_status: 1,
+      disable_reason: 0,
+      amount_spent: "1000",
+      spend_cap: "0",
+      funding_source: "9",
+      failed_delivery_checks: [],
+    }));
+    expect(res.data.issues).toEqual([]);
   });
 });
 
@@ -95,8 +40,8 @@ describe("update_account_dsa_defaults", () => {
       { account_id: "5", payor: "UAB A", beneficiary: "UAB B" },
       () => ({ success: true }),
     );
-    expect(res.requests[0].url.pathname).toEndWith("/act_5");
-    expect(res.requests[0].body).toEqual({
+    expect(res.sent[0]!.url.pathname).toEndWith("/act_5");
+    expect(res.sent[0]!.body).toEqual({
       default_dsa_payor: "UAB A",
       default_dsa_beneficiary: "UAB B",
     });
@@ -109,7 +54,7 @@ describe("update_account_dsa_defaults", () => {
       beneficiary: " ",
     });
     expect(res.isError).toBe(true);
-    expect(res.requests).toHaveLength(0);
+    expect(res.sent).toHaveLength(0);
   });
 });
 
@@ -121,10 +66,10 @@ test("get_account_activity maps filters and unpacks extra_data", async () => {
       data: [{ extra_data: '{"old_value":1,"new_value":2}' }, { extra_data: "not json" }],
     }),
   );
-  const { searchParams } = res.requests[0].url;
+  const { searchParams } = res.sent[0]!.url;
   expect(searchParams.get("oid")).toBe("8");
   expect(searchParams.get("category")).toBe("BUDGET");
-  expect(res.json.data).toEqual([
+  expect(res.data.data).toEqual([
     { extra_data: { old_value: 1, new_value: 2 } },
     { extra_data: "not json" },
   ]);
@@ -134,8 +79,8 @@ test("get_recommendations flattens and only reads", async () => {
   const res = await callTool("get_recommendations", { account_id: "5" }, () => ({
     data: [{ recommendations: [{ type: "A" }, { type: "B" }] }],
   }));
-  expect(res.json.data).toEqual([{ type: "A" }, { type: "B" }]);
-  expect(res.requests.map((r) => r.method)).toEqual(["GET"]);
+  expect(res.data.data).toEqual([{ type: "A" }, { type: "B" }]);
+  expect(res.sent.map((r) => r.method)).toEqual(["GET"]);
 });
 
 test("get_minimum_budgets filters by currency", async () => {
@@ -144,5 +89,40 @@ test("get_minimum_budgets filters by currency", async () => {
     { account_id: "5", currency: "eur" },
     () => ({ data: [{ currency: "USD" }, { currency: "EUR" }] }),
   );
-  expect(res.json.data).toEqual([{ currency: "EUR" }]);
+  expect(res.data.data).toEqual([{ currency: "EUR" }]);
+});
+
+describe("account placement exclusions", () => {
+  test("keeps the existing audience controls", async () => {
+    const audience_controls = { age_min: 21 };
+    const sent = mockGraph(({ method }) =>
+      method === "GET"
+        ? json({ data: [{ audience_controls }] })
+        : json({ success: true }),
+    );
+    await callTool("update_account_placement_exclusions", {
+      account_id: "1",
+      exclusions: ["AUDIENCE_NETWORK_CLASSIC"],
+    });
+    expect(sent[1].body).toEqual({
+      audience_controls,
+      placement_controls: { placement_exclusions: ["AUDIENCE_NETWORK_CLASSIC"] },
+    });
+  });
+
+  test("writes nothing if the read fails, and reports a failure inside a 200", async () => {
+    const args = { account_id: "1", exclusions: [] };
+    const denied = mockGraph(() => json({ error: { message: "no", code: 200 } }, 403));
+    expect((await callTool("update_account_placement_exclusions", args)).isError).toBe(
+      true,
+    );
+    expect(denied.every((r) => r.method === "GET")).toBe(true);
+
+    mockGraph(({ method }) =>
+      json(method === "GET" ? { data: [] } : { success: false, error_message: "nope" }),
+    );
+    const res = await callTool("update_account_placement_exclusions", args);
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain("nope");
+  });
 });

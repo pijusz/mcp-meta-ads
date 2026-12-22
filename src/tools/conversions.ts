@@ -3,11 +3,20 @@ import { z } from "zod";
 import { graphFetch, graphPaginate } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
+import { registerDeleteTool, updateObject } from "@/utils/mutations";
 import { readTool, writeTool } from "@/utils/register-tool";
-import { assertHasFields, run, stripUndefined } from "@/utils/tool-response";
+import {
+  ACCOUNT_ID,
+  ACTION_SOURCE,
+  AFTER,
+  assertExactlyOne,
+  JSON_OBJECT,
+} from "@/utils/schemas";
+import { run, stripUndefined } from "@/utils/tool-response";
 
 /** Custom conversions, dataset quality and pixel creation. */
 
+/** Not the promoted_object list in utils/schemas.ts: Meta accepts different values here. */
 const CUSTOM_EVENT_TYPE = z.enum([
   "ADD_PAYMENT_INFO",
   "ADD_TO_CART",
@@ -29,18 +38,6 @@ const CUSTOM_EVENT_TYPE = z.enum([
   "START_TRIAL",
   "SUBMIT_APPLICATION",
   "SUBSCRIBE",
-]);
-
-const ACTION_SOURCE_TYPE = z.enum([
-  "app",
-  "business_messaging",
-  "chat",
-  "email",
-  "other",
-  "phone_call",
-  "physical_store",
-  "system_generated",
-  "website",
 ]);
 
 const LIST_FIELDS =
@@ -71,13 +68,13 @@ export function registerConversionTools(server: McpServer): void {
     "list_custom_conversions",
     "List an ad account's custom conversions. Use an ID as custom_conversion_id in an ad set's promoted_object.",
     {
-      account_id: z.string(),
+      account_id: ACCOUNT_ID,
       limit: z.number().int().min(1).max(100).optional(),
-      cursor: z.string().optional().describe("next_cursor from the previous page."),
+      after: AFTER,
     },
-    run(async ({ account_id, limit, cursor }) =>
+    run(async ({ account_id, limit, after }) =>
       graphPaginate(`${normalizeActId(account_id)}/customconversions`, {
-        params: { fields: LIST_FIELDS, limit, cursor },
+        params: { fields: LIST_FIELDS, limit, after },
       }),
     ),
   );
@@ -91,12 +88,12 @@ Rule examples:
   {"and":[{"event":{"eq":"Purchase"}},{"value":{"gt":100}}]}
   {"or":[{"url":{"i_contains":"/thank-you"}}]}`,
     {
-      account_id: z.string(),
+      account_id: ACCOUNT_ID,
       name: z.string().min(1),
       event_source_id: z.string().describe("Pixel / dataset ID."),
-      rule: z.record(z.string(), z.unknown()),
+      rule: JSON_OBJECT,
       custom_event_type: CUSTOM_EVENT_TYPE.optional().describe("Conversion category."),
-      action_source_type: ACTION_SOURCE_TYPE.optional(),
+      action_source_type: ACTION_SOURCE.optional(),
       default_conversion_value: z.number().min(0).optional(),
       description: z.string().optional(),
     },
@@ -124,28 +121,20 @@ Rule examples:
     },
     run(async ({ custom_conversion_id, ...fields }) => {
       const body = stripUndefined(fields);
-      assertHasFields(body);
-      const res = await graphFetch<{ success?: boolean }>(custom_conversion_id, {
-        method: "POST",
-        body,
-        repeatable: true,
-      });
-      return { custom_conversion_id, success: res.success ?? true };
+      return {
+        custom_conversion_id,
+        ...(await updateObject(custom_conversion_id, body)),
+      };
     }),
   );
 
-  writeTool(
-    server,
-    "delete_custom_conversion",
-    "⚠️ WRITE OPERATION — Delete a custom conversion. Check first that no ad set optimizes for it.",
-    { custom_conversion_id: z.string() },
-    run(async ({ custom_conversion_id }) => {
-      const res = await graphFetch<{ success?: boolean }>(custom_conversion_id, {
-        method: "DELETE",
-      });
-      return { custom_conversion_id, deleted: res.success ?? true };
-    }),
-  );
+  registerDeleteTool(server, {
+    name: "delete_custom_conversion",
+    description:
+      "⚠️ WRITE OPERATION — Delete a custom conversion. Check first that no ad set optimizes for it.",
+    inputSchema: { custom_conversion_id: z.string() },
+    idField: "custom_conversion_id",
+  });
 
   readTool(
     server,
@@ -187,7 +176,7 @@ Rule examples:
     "⚠️ WRITE OPERATION — Create a Meta Pixel (dataset) on an ad account or a business. Pass exactly one of account_id / business_id.",
     {
       name: z.string().min(1),
-      account_id: z.string().optional(),
+      account_id: ACCOUNT_ID.optional(),
       business_id: z.string().optional(),
       is_crm: z
         .boolean()
@@ -195,11 +184,7 @@ Rule examples:
         .describe("Dataset for CRM lead events. Needs business_id."),
     },
     run(async ({ name, account_id, business_id, is_crm }) => {
-      if (!account_id === !business_id) {
-        throw new MetaApiError({
-          message: "Pass exactly one of account_id and business_id.",
-        });
-      }
+      assertExactlyOne({ account_id, business_id }, "account_id", "business_id");
       if (is_crm !== undefined && !business_id) {
         throw new MetaApiError({ message: "is_crm needs business_id." });
       }

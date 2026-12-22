@@ -1,23 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import {
-  hashField,
-  hashRow,
-  normalizeCity,
-  normalizeCountry,
-  normalizeDob,
-  normalizeEmail,
-  normalizeF5,
-  normalizeFi,
-  normalizeGender,
-  normalizeMadid,
-  normalizeName,
-  normalizePhone,
-  normalizeState,
-  normalizeZip,
-  prepareRows,
-} from "@/services/pii";
-
-const AUDIENCE = { audience: true };
+import { createHash } from "node:crypto";
+import { hashField, normalizeMadid, prepareRows } from "@/services/pii";
 
 describe("hashes published in Meta's docs", () => {
   test.each([
@@ -49,77 +32,76 @@ describe("hashes published in Meta's docs", () => {
   });
 });
 
-describe("normalizers", () => {
-  test("names keep accents and other scripts, lose punctuation and spaces", () => {
-    expect(normalizeName("María Joséfa  ")).toBe("maríajoséfa");
-    expect(normalizeName("Łukasz")).toBe("łukasz");
-    expect(normalizeName("Иван")).toBe("иван");
-    expect(normalizeName("O'Brien-Smith")).toBe("obriensmith");
-    expect(normalizeF5("Žydrūnas")).toBe("žydrū");
-    expect(() => normalizeName("12345")).toThrow(/no letters/);
-  });
+const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
+const AUDIENCE = { audience: true };
+type Context = Parameters<typeof hashField>[2];
 
-  test("audience files need Roman letters outside FN and LN", () => {
-    expect(normalizeCity("São Paulo")).toBe("sãopaulo");
-    expect(normalizeCity("São Paulo", AUDIENCE)).toBe("saopaulo");
-    expect(normalizeCity("Łódź", AUDIENCE)).toBe("lodz");
-    expect(normalizeFi("Žydrūnas", AUDIENCE)).toBe("z");
-    expect(normalizeCity("Москва")).toBe("москва");
-    expect(() => normalizeCity("Москва", AUDIENCE)).toThrow(/Roman/);
-  });
-
-  test("state", () => {
-    expect(normalizeState("New South Wales")).toBe("newsouthwales");
-    expect(normalizeState("N.Y.", { country: "US" })).toBe("ny");
-    expect(() => normalizeState("New York", { country: "US" })).toThrow(/2-letter/);
-  });
-
-  test("zip", () => {
-    expect(normalizeZip("94110-1234", "US")).toBe("94110");
-    expect(normalizeZip("94110-1234")).toBe("94110");
-    expect(normalizeZip("94110-1234", hashField("COUNTRY", "us"))).toBe("94110");
-    expect(normalizeZip("LV-1010", "lv")).toBe("lv1010");
-    expect(normalizeZip("12345-678", "br")).toBe("12345678");
-    expect(normalizeZip("SW1A 1AA")).toBe("sw1a1aa");
-    expect(normalizeZip("10115")).toBe("10115");
-    expect(() => normalizeZip("1103", "us")).toThrow(/5 digits/);
-  });
-
-  test("phone", () => {
-    expect(normalizePhone("00 1 415 5551234")).toBe("14155551234");
-    expect(() => normalizePhone("0612345678")).toThrow(/country code/);
-    expect(() => normalizePhone("+44 (0)20 7946 0958")).toThrow(/trunk prefix/);
-    expect(() => normalizePhone("+1 650 555 1212 ext 3")).toThrow(/extensions/);
-    expect(() => normalizePhone("12345")).toThrow(/7-15 digits/);
+describe("normalization before hashing", () => {
+  const accepted: Array<[string, string, string, Context?]> = [
+    ["FN", "María Joséfa  ", "maríajoséfa"],
+    ["FN", "Łukasz", "łukasz"],
+    ["LN", "Иван", "иван"],
+    ["LN", "O'Brien-Smith", "obriensmith"],
+    ["F5FIRST", "Žydrūnas", "žydrū"],
+    ["CT", "São Paulo", "sãopaulo"],
+    ["CT", "Москва", "москва"],
+    // Audience files need Roman letters outside FN and LN.
+    ["CT", "São Paulo", "saopaulo", AUDIENCE],
+    ["CT", "Łódź", "lodz", AUDIENCE],
+    ["FI", "Žydrūnas", "z", AUDIENCE],
+    ["ST", "New South Wales", "newsouthwales"],
+    ["ST", "N.Y.", "ny", { country: "US" }],
+    ["ZIP", "94110-1234", "94110", { country: "US" }],
+    ["ZIP", "94110-1234", "94110"],
+    ["ZIP", "94110-1234", "94110", { country: sha256("us") }],
+    ["ZIP", "LV-1010", "lv1010", { country: "lv" }],
+    ["ZIP", "12345-678", "12345678", { country: "br" }],
+    ["ZIP", "SW1A 1AA", "sw1a1aa"],
+    ["ZIP", "10115", "10115"],
+    ["PHONE", "00 1 415 5551234", "14155551234"],
     // Meta adds the code itself when the row has a COUNTRY.
-    expect(normalizePhone("0612345678", { audience: true, country: "fr" })).toBe(
-      "612345678",
-    );
+    ["PHONE", "0612345678", "612345678", { audience: true, country: "fr" }],
+    ["DOB", "1997-02-16", "19970216"],
+    ["DOB", "19970216", "19970216"],
+    ["DOB", "16/02/1997", "19970216"],
+    ["DOB", "1997-2-16", "19970216"],
+    ["COUNTRY", "U.S.", "us"],
+    ["GEN", "Female", "f"],
+    ["EMAIL", " A.B@Example.COM ", "a.b@example.com"],
+  ];
+  test.each(accepted)(
+    "%s %j is hashed as %j",
+    (...[field, value, normalized, context]) => {
+      expect(hashField(field, value, context)).toBe(sha256(normalized));
+    },
+  );
+
+  const rejected: Array<[string, string[], RegExp, Context?]> = [
+    ["FN", ["12345"], /no letters/],
+    ["CT", ["Москва"], /Roman/, AUDIENCE],
+    ["ST", ["New York"], /2-letter/, { country: "US" }],
+    ["ZIP", ["1103"], /5 digits/, { country: "us" }],
+    ["PHONE", ["0612345678"], /country code/],
+    ["PHONE", ["+44 (0)20 7946 0958"], /trunk prefix/],
+    ["PHONE", ["+1 650 555 1212 ext 3"], /extensions/],
+    ["PHONE", ["12345"], /7-15 digits/],
+    ["DOB", ["03/04/1997"], /ambiguous/],
+    [
+      "DOB",
+      ["1997-13-40", "2023-02-29", "02161997", "1850-01-01", "soon"],
+      /real past date/,
+    ],
+    ["COUNTRY", ["Germany", "Lithuania", "USA", "uk", "zz"], /ISO 3166-1/],
+    ["GEN", ["mujer", "Mrs", "x"], /expected m, f/],
+    ["EMAIL", ["not-an-email", "a@b", "a@b.com."], /name@domain/],
+  ];
+  test.each(rejected)("%s rejects %j", (...[field, values, message, context]) => {
+    for (const v of values) {
+      expect(() => hashField(field, v, context)).toThrow(message);
+    }
   });
 
-  test("date of birth", () => {
-    for (const v of ["1997-02-16", "19970216", "16/02/1997", "1997-2-16"]) {
-      expect(normalizeDob(v)).toBe("19970216");
-    }
-    expect(() => normalizeDob("03/04/1997")).toThrow(/ambiguous/);
-    for (const v of ["1997-13-40", "2023-02-29", "02161997", "1850-01-01", "soon"]) {
-      expect(() => normalizeDob(v)).toThrow(/real past date/);
-    }
-  });
-
-  test("country, gender, email and MADID reject what they can't map", () => {
-    expect(normalizeCountry("U.S.")).toBe("us");
-    for (const v of ["Germany", "Lithuania", "USA", "uk", "zz"]) {
-      expect(() => normalizeCountry(v)).toThrow(/ISO 3166-1/);
-    }
-    expect(normalizeGender("Female")).toBe("f");
-    for (const v of ["mujer", "Mrs", "x"]) {
-      expect(() => normalizeGender(v)).toThrow(/expected m, f/);
-    }
-    expect(normalizeEmail(" A.B@Example.COM ")).toBe("a.b@example.com");
-    for (const v of ["not-an-email", "a@b", "a@b.com."]) {
-      expect(() => normalizeEmail(v)).toThrow(/name@domain/);
-    }
+  test("mobile advertiser IDs", () => {
     expect(normalizeMadid("B67385F8-9A82-4670-8C0A-6F9EA7513F5F")).toBe(
       "b67385f8-9a82-4670-8c0a-6f9ea7513f5f",
     );
@@ -167,13 +149,13 @@ describe("hashField", () => {
 });
 
 describe("customer file rows", () => {
-  test("hashRow uses the row's COUNTRY and leaves raw columns unhashed", () => {
+  test("a row's COUNTRY drives its ZIP, and raw columns stay unhashed", () => {
     const madid = "B67385F8-9A82-4670-8C0A-6F9EA7513F5F";
-    const row = hashRow(
+    const { data } = prepareRows(
       ["ZIP", "COUNTRY", "EXTERN_ID", "MADID", "APPUID", "LOOKALIKE_VALUE"],
-      ["94110-1234", "US", "User-42", madid, 1234567890, "44.5"],
+      [["941101234", "US", "User-42", madid, 1234567890, "44.5"]],
     );
-    expect(row).toEqual([
+    expect(data[0]).toEqual([
       hashField("ZIP", "94110"),
       hashField("COUNTRY", "us"),
       "User-42",
@@ -219,6 +201,8 @@ describe("customer file rows", () => {
   });
 
   test("IDs that already lost digits as numbers are rejected", () => {
-    expect(() => hashRow(["APPUID"], [2 ** 60])).toThrow(/string/);
+    const { data, problems } = prepareRows(["APPUID"], [[2 ** 60]]);
+    expect(data).toEqual([]);
+    expect(Object.keys(problems)[0]).toMatch(/pass it as a string/);
   });
 });

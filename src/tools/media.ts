@@ -14,6 +14,7 @@ import {
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
 import { readTool, writeTool } from "@/utils/register-tool";
+import { ACCOUNT_ID, assertExactlyOne } from "@/utils/schemas";
 import { run } from "@/utils/tool-response";
 
 /** Image and video upload. Creatives reference the resulting hash or video ID. */
@@ -40,12 +41,6 @@ interface Thumbnail {
   is_preferred?: boolean;
 }
 
-function exactlyOne(args: Record<string, unknown>, a: string, b: string): void {
-  if (Boolean(args[a]) === Boolean(args[b])) {
-    throw new MetaApiError({ message: `Provide exactly one of ${a} / ${b}.` });
-  }
-}
-
 export function registerMediaTools(server: McpServer): void {
   writeTool(
     server,
@@ -54,12 +49,12 @@ export function registerMediaTools(server: McpServer): void {
 
 Local file or public HTTPS URL (this server downloads it). JPG, PNG, GIF, WebP, BMP, TIFF or HEIC, up to ${MAX_IMAGE_BYTES / 1024 / 1024} MB. The returned url is temporary: don't use it in creatives.`,
     {
-      account_id: z.string().describe("Ad account ID, with or without 'act_' prefix."),
+      account_id: ACCOUNT_ID,
       image_path: z.string().optional().describe("Absolute local path."),
       image_url: HTTPS_URL.optional(),
     },
     run(async (args) => {
-      exactlyOne(args, "image_path", "image_url");
+      assertExactlyOne(args, "image_path", "image_url");
       const actId = normalizeActId(args.account_id);
       let bytes: Buffer;
       if (args.image_url) {
@@ -96,13 +91,13 @@ Local file or public HTTPS URL (this server downloads it). JPG, PNG, GIF, WebP, 
 
 Local file (sent in chunks) or public HTTPS URL (Meta fetches it). If a local upload takes over ${UPLOAD_WAIT_MS / 1000}s it continues in the background and returns state 'uploading'; keep this server running. Then call get_video_status until ready, and use its thumbnail_url as video_data.image_url.`,
     {
-      account_id: z.string().describe("Ad account ID, with or without 'act_' prefix."),
+      account_id: ACCOUNT_ID,
       video_path: z.string().optional().describe("Absolute local path."),
       video_url: HTTPS_URL.optional(),
       name: z.string().optional().describe("Name in the video library."),
     },
     run(async (args) => {
-      exactlyOne(args, "video_path", "video_url");
+      assertExactlyOne(args, "video_path", "video_url");
       const actId = normalizeActId(args.account_id);
       if (args.video_url) {
         const res = await graphFetch<{ id: string }>(`${actId}/advideos`, {

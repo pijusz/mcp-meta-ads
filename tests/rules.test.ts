@@ -1,88 +1,30 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { cacheClear } from "@/services/cache";
-import { type RuleInput, registerRuleTools, ruleProblems } from "@/tools/rules";
+import { describe, expect, test } from "bun:test";
+import { callTool, isolateGraph } from "./_harness";
 
-process.env.META_ADS_ENV_FILE = "/tmp/mcp-meta-ads-test-no-such-file.env";
-process.env.META_ADS_ACCESS_TOKEN = "test-token";
-process.env.META_ADS_APP_SECRET = "";
+isolateGraph();
 
-interface Request {
-  method: string;
-  url: URL;
-  token: string | null;
-  body: any;
-}
-
-const originalFetch = globalThis.fetch;
-beforeEach(cacheClear);
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-});
-
-/** Call a tool through a real MCP client with Meta's responses stubbed. */
-async function callTool(
-  name: string,
-  args: Record<string, unknown>,
-  respond: (req: Request) => unknown = () => ({ data: [] }),
-) {
-  const requests: Request[] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const req: Request = {
-      method: init?.method ?? "GET",
-      url: new URL(String(input)),
-      token: new Headers(init?.headers).get("authorization"),
-      body: init?.body ? JSON.parse(String(init.body)) : undefined,
-    };
-    requests.push(req);
-    const out = respond(req);
-    return out instanceof Response ? out : Response.json(out);
-  }) as unknown as typeof fetch;
-  const server = new McpServer({ name: "t", version: "0" });
-  registerRuleTools(server);
-  const [clientT, serverT] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverT);
-  const client = new Client({ name: "t", version: "0" });
-  await client.connect(clientT);
-  const res = (await client.callTool({ name, arguments: args })) as any;
-  await client.close();
-  const text: string = res.content[0].text;
-  return {
-    isError: res.isError === true,
-    text,
-    json: text.startsWith("{") ? JSON.parse(text) : undefined,
-    requests,
-  };
-}
-
-const adsets = { field: "entity_type", operator: "EQUAL" as const, value: "ADSET" };
-const spent = { field: "spent", operator: "GREATER_THAN" as const, value: 5000 };
+const adsets = { field: "entity_type", operator: "EQUAL", value: "ADSET" };
+const spent = { field: "spent", operator: "GREATER_THAN", value: 5000 };
 const lastWeek = {
   field: "time_preset",
-  operator: "EQUAL" as const,
+  operator: "EQUAL",
   value: "LAST_7_DAYS",
 };
 const RULE = {
   evaluation_spec: {
-    evaluation_type: "SCHEDULE" as const,
+    evaluation_type: "SCHEDULE",
     filters: [adsets, lastWeek, spent],
   },
-  execution_spec: { execution_type: "PAUSE" as const },
-  schedule_spec: { schedule_type: "DAILY" as const },
+  execution_spec: { execution_type: "PAUSE" },
+  schedule_spec: { schedule_type: "DAILY" },
 };
 
-describe("ruleProblems", () => {
-  test("accepts a valid scheduled rule", () => {
-    expect(ruleProblems(RULE)).toEqual([]);
-  });
-
+describe("create_automated_rule rejects", () => {
   const evaluation = (filters: any[], type = "SCHEDULE", trigger?: any) => ({
-    evaluation_spec: { evaluation_type: type as any, filters, trigger },
+    evaluation_spec: { evaluation_type: type, filters, trigger },
   });
   const trigger = { type: "METADATA_CREATION" };
-  const invalid: Array<[string, RuleInput, RegExp]> = [
+  const invalid: Array<[string, Record<string, unknown>, RegExp]> = [
     ["no scope filter", { ...RULE, ...evaluation([lastWeek, spent]) }, /entity_type/],
     ["metric without time_preset", { ...RULE, ...evaluation([adsets, spent]) }, /spent/],
     ["no schedule", { ...RULE, schedule_spec: undefined }, /need schedule_spec/],
@@ -118,8 +60,11 @@ describe("ruleProblems", () => {
       /CUSTOM schedules/,
     ],
   ];
-  test.each(invalid)("rejects %s", (_name, rule, message) => {
-    expect(ruleProblems(rule).join(" ")).toMatch(message);
+  test.each(invalid)("%s", async (_name, rule, message) => {
+    const args = { account_id: "5", name: "x", ...rule };
+    const { data, sent } = await callTool("create_automated_rule", args);
+    expect(data.error.message).toMatch(message);
+    expect(sent).toHaveLength(0);
   });
 });
 
@@ -130,13 +75,13 @@ describe("rule tools", () => {
       { account_id: "5", name: "Stop loss", ...RULE },
       () => ({ id: "1" }),
     );
-    expect(res.requests[0].url.pathname).toEndWith("/act_5/adrules_library");
-    expect(res.requests[0].body).toEqual({
+    expect(res.sent[0]!.url.pathname).toEndWith("/act_5/adrules_library");
+    expect(res.sent[0]!.body).toEqual({
       name: "Stop loss",
       ...RULE,
       status: "DISABLED",
     });
-    expect(res.json.status).toBe("DISABLED");
+    expect(res.data.status).toBe("DISABLED");
   });
 
   test("update sends only the changed fields", async () => {
@@ -145,29 +90,29 @@ describe("rule tools", () => {
       { rule_id: "1", evaluation_spec: RULE.evaluation_spec },
       () => ({ success: true }),
     );
-    expect(res.requests[0].body).toEqual({ evaluation_spec: RULE.evaluation_spec });
+    expect(res.sent[0]!.body).toEqual({ evaluation_spec: RULE.evaluation_spec });
   });
 
   test("update without changes is rejected", async () => {
     const res = await callTool("update_automated_rule", { rule_id: "1" });
     expect(res.isError).toBe(true);
-    expect(res.requests).toHaveLength(0);
+    expect(res.sent).toHaveLength(0);
   });
 
   test("delete uses DELETE on the rule", async () => {
     const res = await callTool("delete_automated_rule", { rule_id: "1" }, () => ({
       success: true,
     }));
-    expect(res.requests[0].method).toBe("DELETE");
-    expect(res.json).toEqual({ rule_id: "1", deleted: true });
+    expect(res.sent[0]!.method).toBe("DELETE");
+    expect(res.data).toEqual({ rule_id: "1", deleted: true });
   });
 
   test("history reads one rule or the whole account", async () => {
     const one = await callTool("get_rule_history", { rule_id: "1" });
-    expect(one.requests[0].url.pathname).toEndWith("/1/history");
+    expect(one.sent[0]!.url.pathname).toEndWith("/1/history");
     const all = await callTool("get_rule_history", { account_id: "5" });
-    expect(all.requests[0].url.pathname).toEndWith("/act_5/adrules_history");
-    expect(all.requests[0].url.searchParams.get("fields")).toStartWith("rule_id,");
+    expect(all.sent[0]!.url.pathname).toEndWith("/act_5/adrules_history");
+    expect(all.sent[0]!.url.searchParams.get("fields")).toStartWith("rule_id,");
     expect((await callTool("get_rule_history", {})).isError).toBe(true);
   });
 });

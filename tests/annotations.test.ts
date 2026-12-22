@@ -1,14 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createServer } from "@/server";
+import { connect } from "./_harness";
 
 async function listTools() {
-  const server = createServer();
-  const [clientT, serverT] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverT);
-  const client = new Client({ name: "test", version: "0" });
-  await client.connect(clientT);
+  const client = await connect();
   const { tools } = await client.listTools();
   await client.close();
   return new Map(tools.map((t) => [t.name, t.annotations ?? {}]));
@@ -70,4 +64,22 @@ describe("tool annotations", () => {
       idempotentHint: false,
     });
   });
+
+  test("resending a replacement is not harmless", async () => {
+    const tools = await listTools();
+    for (const name of ["replace_audience_users", "upload_audience_file"]) {
+      expect(tools.get(name)).toMatchObject({
+        destructiveHint: true,
+        idempotentHint: false,
+      });
+    }
+  });
+});
+
+test("every tool rejects unknown arguments", async () => {
+  const client = await connect();
+  const { tools } = await client.listTools();
+  await client.close();
+  const lax = tools.filter((t) => t.inputSchema.additionalProperties !== false);
+  expect(lax.map((t) => t.name)).toEqual([]);
 });

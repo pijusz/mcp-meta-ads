@@ -1,30 +1,15 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import {
   classifyError,
-  getPageAccessToken,
   graphFetch,
   regainAccessMs,
   supportsIdempotencyKey,
   usagePercent,
 } from "@/services/meta-graph-api";
 import { errorPayload, MetaApiError } from "@/utils/errors";
-import { json, metaError, mockGraph } from "./_harness";
+import { callTool, isolateGraph, json, metaError, mockGraph } from "./_harness";
 
-const realFetch = globalThis.fetch;
-const realTimeout = globalThis.setTimeout;
-let timers: ReturnType<typeof spyOn>;
-
-// Run backoff sleeps immediately, but leave the 30s request timer alone.
-beforeEach(() => {
-  timers = spyOn(globalThis, "setTimeout").mockImplementation(((
-    fn: () => void,
-    ms = 0,
-  ) => (ms >= 29_999 ? realTimeout(fn, ms) : realTimeout(fn, 0))) as any);
-});
-afterEach(() => {
-  timers.mockRestore();
-  globalThis.fetch = realFetch;
-});
+isolateGraph();
 
 const caught = async (p: Promise<unknown>): Promise<MetaApiError> => {
   try {
@@ -125,33 +110,60 @@ test("idempotency keys go only to the four supported edges, and not to dry runs"
   ).toBe(false);
 });
 
-test("usage headers: every percentage field counts, and units are converted", () => {
-  const h = new Headers({
-    "x-ad-account-usage": JSON.stringify({
-      acc_id_util_pct: 100,
-      reset_time_duration: 20,
-    }),
-  });
-  expect(usagePercent(h)).toBe(100);
-  expect(regainAccessMs(h)).toBe(20_000);
-  const calm = new Headers({
-    "x-ad-account-usage": JSON.stringify({
-      acc_id_util_pct: 10,
-      reset_time_duration: 20,
-    }),
-  });
-  expect(regainAccessMs(calm)).toBeUndefined();
+test("usage headers: every percentage field counts", () => {
+  const header = (name: string, value: unknown) =>
+    new Headers({ [name]: JSON.stringify(value) });
+  for (const key of ["call_count", "total_cputime", "total_time"]) {
+    expect(usagePercent(header("x-app-usage", { [key]: 90 }))).toBe(90);
+    const business = header("x-business-use-case-usage", { "1": [{ [key]: 80 }] });
+    expect(usagePercent(business)).toBe(80);
+  }
+  expect(usagePercent(header("x-ad-account-usage", { acc_id_util_pct: 70 }))).toBe(70);
+  const insights = header("x-fb-ads-insights-throttle", { app_id_util_pct: 60 });
+  expect(usagePercent(insights)).toBe(60);
 });
 
-test("Page tokens are fetched once and used for the call", async () => {
-  const sent = mockGraph((s) =>
-    s.url.searchParams.get("fields") === "access_token"
-      ? json({ access_token: "page-token" })
-      : json({ data: [] }),
-  );
-  for (let i = 0; i < 2; i++) {
-    await graphFetch("777/insights", { accessToken: await getPageAccessToken("777") });
-  }
-  expect(sent).toHaveLength(3);
-  expect(sent[1]!.headers.Authorization).toBe("Bearer page-token");
+test("reset_time_duration is in seconds and only counts once usage is exhausted", () => {
+  const wait = (acc_id_util_pct: number) =>
+    regainAccessMs(
+      new Headers({
+        "x-ad-account-usage": JSON.stringify({
+          acc_id_util_pct,
+          reset_time_duration: 20,
+        }),
+      }),
+    );
+  expect(wait(100)).toBe(20_000);
+  expect(wait(10)).toBeUndefined();
+});
+
+describe("after a 5xx, a tool re-sends only what can't be applied twice", () => {
+  const person = { audience_id: "1", emails: ["a@b.com"] };
+  const sale = {
+    pixel_id: "1",
+    events: [
+      {
+        event_name: "Lead",
+        action_source: "physical_store",
+        user_data: { em: "a@b.com" },
+      },
+    ],
+  };
+  test.each([
+    ["update_campaign", { campaign_id: "1", name: "x" }, 2],
+    ["pause_adset", { adset_id: "1" }, 2],
+    ["delete_ad", { ad_id: "1" }, 2],
+    ["duplicate_campaign", { campaign_id: "1" }, 1],
+    ["create_custom_audience", { account_id: "1", name: "x" }, 1],
+    ["add_users_to_audience", person, 1],
+    ["send_conversion_events", sale, 1],
+    ["raw_graph_post", { path: "1/copies" }, 1],
+  ])("%s", async (name, args, requests) => {
+    const { sent, isError, data } = await callTool(name, args, (_, i) =>
+      i === 0 ? metaError(2, undefined, 500) : { success: true },
+    );
+    expect(sent).toHaveLength(requests);
+    expect(isError).toBe(requests === 1);
+    if (isError) expect(data.error.outcome_unknown).toBe(true);
+  });
 });

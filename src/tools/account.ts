@@ -3,8 +3,10 @@ import { z } from "zod";
 import { graphFetch, graphPaginate } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
+import { updateObject } from "@/utils/mutations";
 import { readTool, writeTool } from "@/utils/register-tool";
-import { fail, ok, run } from "@/utils/tool-response";
+import { ACCOUNT_ID, AFTER } from "@/utils/schemas";
+import { run } from "@/utils/tool-response";
 
 /** Account-level state: health, DSA defaults, change log, recommendations. */
 
@@ -46,9 +48,7 @@ const HEALTH_FIELDS =
 const ACTIVITY_FIELDS =
   "event_time,event_type,translated_event_type,actor_name,actor_id,application_name,object_id,object_name,object_type,extra_data";
 
-const ACCOUNT_ID = z.string().describe("Ad account ID, with or without 'act_'.");
-
-export interface AccountHealth {
+interface AccountHealth {
   account_status?: number;
   disable_reason?: number;
   /** Money fields are strings in the currency's minor unit. */
@@ -58,8 +58,8 @@ export interface AccountHealth {
   failed_delivery_checks?: unknown[];
 }
 
-/** Reasons ads may not deliver. Exported for unit testing. */
-export function accountIssues(account: AccountHealth): string[] {
+/** Reasons ads may not deliver. */
+function accountIssues(account: AccountHealth): string[] {
   const out: string[] = [];
   const { account_status: status, disable_reason: reason } = account;
   if (status !== undefined && status !== 1) {
@@ -95,27 +95,23 @@ export function registerAccountTools(server: McpServer): void {
     "get_account_health",
     "Check whether an ad account can deliver: status, disable reason, payment, spending limit, failed checks, DSA defaults and opportunity score, with an 'issues' summary. Money is in the currency's minor unit; spend_cap 0 means no limit.",
     { account_id: ACCOUNT_ID },
-    async ({ account_id }) => {
-      try {
-        const account = await graphFetch<AccountHealth & Record<string, unknown>>(
-          normalizeActId(account_id),
-          { params: { fields: HEALTH_FIELDS } },
-        );
-        const { account_status: status, disable_reason: reason } = account;
-        return ok({
-          issues: accountIssues(account),
-          ...account,
-          ...(status !== undefined && {
-            account_status_name: ACCOUNT_STATUS[status] ?? "UNKNOWN",
-          }),
-          ...(reason !== undefined && {
-            disable_reason_name: DISABLE_REASON[reason] ?? "UNKNOWN",
-          }),
-        });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ account_id }) => {
+      const account = await graphFetch<AccountHealth & Record<string, unknown>>(
+        normalizeActId(account_id),
+        { params: { fields: HEALTH_FIELDS } },
+      );
+      const { account_status: status, disable_reason: reason } = account;
+      return {
+        issues: accountIssues(account),
+        ...account,
+        ...(status !== undefined && {
+          account_status_name: ACCOUNT_STATUS[status] ?? "UNKNOWN",
+        }),
+        ...(reason !== undefined && {
+          disable_reason_name: DISABLE_REASON[reason] ?? "UNKNOWN",
+        }),
+      };
+    }),
   );
 
   writeTool(
@@ -127,28 +123,19 @@ export function registerAccountTools(server: McpServer): void {
       payor: z.string().max(512).describe("Who pays for the ads."),
       beneficiary: z.string().max(512).describe("Who the ads are for."),
     },
-    async ({ account_id, payor, beneficiary }) => {
-      try {
-        const values = {
-          default_dsa_payor: payor.trim(),
-          default_dsa_beneficiary: beneficiary.trim(),
-        };
-        if (!values.default_dsa_payor !== !values.default_dsa_beneficiary) {
-          throw new MetaApiError({
-            message: "Set both payor and beneficiary, or leave both empty to clear them.",
-          });
-        }
-        const actId = normalizeActId(account_id);
-        const res = await graphFetch<{ success?: boolean }>(actId, {
-          method: "POST",
-          body: values,
-          repeatable: true,
+    run(async ({ account_id, payor, beneficiary }) => {
+      const values = {
+        default_dsa_payor: payor.trim(),
+        default_dsa_beneficiary: beneficiary.trim(),
+      };
+      if (!values.default_dsa_payor !== !values.default_dsa_beneficiary) {
+        throw new MetaApiError({
+          message: "Set both payor and beneficiary, or leave both empty to clear them.",
         });
-        return ok({ account_id: actId, ...values, success: res.success ?? true });
-      } catch (err) {
-        return fail(err);
       }
-    },
+      const actId = normalizeActId(account_id);
+      return { account_id: actId, ...values, ...(await updateObject(actId, values)) };
+    }),
   );
 
   readTool(
@@ -156,16 +143,12 @@ export function registerAccountTools(server: McpServer): void {
     "get_dsa_recommendations",
     "Get Meta's suggested payor / beneficiary names for an ad account, based on its past activity.",
     { account_id: ACCOUNT_ID },
-    async ({ account_id }) => {
-      try {
-        const res = await graphFetch<{ data?: unknown[] }>(
-          `${normalizeActId(account_id)}/dsa_recommendations`,
-        );
-        return ok({ data: res.data ?? [] });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ account_id }) => {
+      const res = await graphFetch<{ data?: unknown[] }>(
+        `${normalizeActId(account_id)}/dsa_recommendations`,
+      );
+      return { data: res.data ?? [] };
+    }),
   );
 
   readTool(
@@ -197,30 +180,26 @@ export function registerAccountTools(server: McpServer): void {
         .optional()
         .describe("With object_id: also changes to objects inside it."),
       limit: z.number().int().min(1).max(200).default(50),
-      after: z.string().optional().describe("next_cursor from the previous page."),
+      after: AFTER,
     },
-    async (args) => {
-      try {
-        const page = await graphPaginate<Record<string, unknown>>(
-          `${normalizeActId(args.account_id)}/activities`,
-          {
-            params: {
-              fields: ACTIVITY_FIELDS,
-              since: args.since,
-              until: args.until,
-              category: args.category,
-              oid: args.object_id,
-              add_children: args.include_children,
-              limit: args.limit,
-              after: args.after,
-            },
+    run(async (args) => {
+      const page = await graphPaginate<Record<string, unknown>>(
+        `${normalizeActId(args.account_id)}/activities`,
+        {
+          params: {
+            fields: ACTIVITY_FIELDS,
+            since: args.since,
+            until: args.until,
+            category: args.category,
+            oid: args.object_id,
+            add_children: args.include_children,
+            limit: args.limit,
+            after: args.after,
           },
-        );
-        return ok({ ...page, data: page.data.map(parseExtraData) });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+        },
+      );
+      return { ...page, data: page.data.map(parseExtraData) };
+    }),
   );
 
   readTool(
@@ -228,16 +207,12 @@ export function registerAccountTools(server: McpServer): void {
     "get_recommendations",
     "List Meta's optimization recommendations for an ad account with estimated lift. Read only; applies nothing.",
     { account_id: ACCOUNT_ID },
-    async ({ account_id }) => {
-      try {
-        const res = await graphFetch<{ data?: Array<{ recommendations?: unknown[] }> }>(
-          `${normalizeActId(account_id)}/recommendations`,
-        );
-        return ok({ data: (res.data ?? []).flatMap((d) => d.recommendations ?? []) });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ account_id }) => {
+      const res = await graphFetch<{ data?: Array<{ recommendations?: unknown[] }> }>(
+        `${normalizeActId(account_id)}/recommendations`,
+      );
+      return { data: (res.data ?? []).flatMap((d) => d.recommendations ?? []) };
+    }),
   );
 
   readTool(
@@ -253,21 +228,17 @@ export function registerAccountTools(server: McpServer): void {
         .optional()
         .describe("Bid in minor units, if the ad set uses one."),
     },
-    async ({ account_id, currency, bid_amount }) => {
-      try {
-        const page = await graphPaginate<{ currency?: string }>(
-          `${normalizeActId(account_id)}/minimum_budgets`,
-          { params: { bid_amount, limit: 200 } },
-        );
-        const wanted = currency?.toUpperCase();
-        return ok({
-          ...page,
-          data: wanted ? page.data.filter((row) => row.currency === wanted) : page.data,
-        });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ account_id, currency, bid_amount }) => {
+      const page = await graphPaginate<{ currency?: string }>(
+        `${normalizeActId(account_id)}/minimum_budgets`,
+        { params: { bid_amount, limit: 200 } },
+      );
+      const wanted = currency?.toUpperCase();
+      return {
+        ...page,
+        data: wanted ? page.data.filter((row) => row.currency === wanted) : page.data,
+      };
+    }),
   );
 
   readTool(
@@ -297,31 +268,16 @@ export function registerAccountTools(server: McpServer): void {
     run(async ({ account_id, exclusions }) => {
       const actId = normalizeActId(account_id);
       const before = await readControls(actId);
-      const res = await graphFetch<{
-        success?: boolean;
-        error_code?: string | number;
-        error_message?: string;
-      }>(`${actId}/account_controls`, {
-        method: "POST",
-        body: {
-          // Meta requires this field, so leaving it out isn't an option.
-          audience_controls: before?.audience_controls ?? {},
-          placement_controls: { placement_exclusions: exclusions },
-        },
-        repeatable: true,
+      const saved = await updateObject(`${actId}/account_controls`, {
+        // Meta requires this field, so leaving it out isn't an option.
+        audience_controls: before?.audience_controls ?? {},
+        placement_controls: { placement_exclusions: exclusions },
       });
-      // This edge can report a failure inside a 200 response.
-      if (res.success === false || res.error_message) {
-        throw new MetaApiError({
-          message: res.error_message ?? "Meta didn't save the account controls.",
-          raw: res,
-        });
-      }
       return {
         account_id: actId,
         exclusions,
         previous: before?.placement_controls ?? null,
-        success: true,
+        ...saved,
       };
     }),
   );
@@ -333,12 +289,11 @@ export function registerAccountTools(server: McpServer): void {
     { account_id: ACCOUNT_ID, audience_ids: z.array(z.string()) },
     run(async ({ account_id, audience_ids }) => {
       const actId = normalizeActId(account_id);
-      const res = await graphFetch<{ success?: boolean }>(actId, {
-        method: "POST",
-        body: { existing_customers: audience_ids },
-        repeatable: true,
-      });
-      return { account_id: actId, audience_ids, success: res.success ?? true };
+      return {
+        account_id: actId,
+        audience_ids,
+        ...(await updateObject(actId, { existing_customers: audience_ids })),
+      };
     }),
   );
 }

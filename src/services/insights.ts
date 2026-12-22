@@ -1,5 +1,5 @@
 import { getEnv } from "@/config/env";
-import { graphFetch } from "@/services/meta-graph-api";
+import { graphFetch, graphPaginate, sleep } from "@/services/meta-graph-api";
 import { MetaApiError } from "@/utils/errors";
 import { log } from "@/utils/logger";
 
@@ -217,15 +217,6 @@ export function shouldFallbackToAsync(err: unknown): boolean {
   return /reduce\s+the\s+amount\s+of\s+data|query\s+asynchronously/i.test(err.message);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-interface Page {
-  data?: InsightsRow[];
-  paging?: { cursors?: { after?: string }; next?: string };
-}
-
 /** Follow pages until `limit` rows or the end, whichever comes first. */
 async function readRows(
   path: string,
@@ -236,15 +227,15 @@ async function readRows(
   const data: InsightsRow[] = [];
   let cursor = after;
   while (true) {
-    const page = await graphFetch<Page>(path, {
+    const page = await graphPaginate<InsightsRow>(path, {
       params: {
         ...params,
         limit: Math.min(limit - data.length, PAGE_SIZE),
         after: cursor,
       },
     });
-    data.push(...(page.data ?? []));
-    const next = page.paging?.next ? page.paging.cursors?.after : undefined;
+    data.push(...page.data);
+    const next = page.next_cursor;
     // A repeated cursor would loop forever.
     if (!next || next === cursor) return { data };
     cursor = next;

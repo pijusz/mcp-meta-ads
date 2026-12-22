@@ -17,24 +17,16 @@ const ADDITIVE: ToolAnnotations = {
   openWorldHint: true,
 };
 
-/** Overwrites fields on an existing object; repeating the call with the same args is a no-op. */
-const OVERWRITE: ToolAnnotations = {
+/** Overwrites or removes something; repeating the call with the same args changes nothing more. */
+export const OVERWRITE: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
   idempotentHint: true,
   openWorldHint: true,
 };
 
-/** Removes / archives an object or its data. Repeat calls have no further effect. */
-const REMOVE: ToolAnnotations = {
-  readOnlyHint: false,
-  destructiveHint: true,
-  idempotentHint: true,
-  openWorldHint: true,
-};
-
-/** Unknown effect (e.g. raw_graph_post): assume the worst. */
-const WRITE: ToolAnnotations = {
+/** Unknown effect, or a change that must not be repeated blindly: assume the worst. */
+export const WRITE: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
   idempotentHint: false,
@@ -42,18 +34,13 @@ const WRITE: ToolAnnotations = {
 };
 
 /**
- * Derive MCP behaviour hints for a mutating tool from its name, so every
- * write tool gets accurate annotations without per-call boilerplate.
- * Exported for tests.
+ * Default hints for a mutating tool, from the verb its name starts with. A tool
+ * whose verb is misleading passes its own hints to `writeTool`.
  */
-export function writeAnnotationsFor(name: string): ToolAnnotations {
-  if (/^(delete|archive|remove)_/.test(name) || name === "raw_graph_delete")
-    return REMOVE;
-  if (
-    /^(update|pause|resume|replace)_/.test(name) ||
-    /^(bulk_upsert_products|upload_product_feed|upload_audience_file)$/.test(name)
-  )
+function writeAnnotationsFor(name: string): ToolAnnotations {
+  if (/^(delete|archive|remove|update|pause|resume|replace)_/.test(name)) {
     return OVERWRITE;
+  }
   if (/^(create|duplicate|upload|add|send)_/.test(name)) return ADDITIVE;
   return WRITE;
 }
@@ -88,13 +75,14 @@ export function writeTool<Args extends ZodRawShape>(
   description: string,
   inputSchema: Args,
   handler: ToolCallback<Args>,
+  annotations: ToolAnnotations = writeAnnotationsFor(name),
 ) {
   return server.registerTool(
     name,
     {
       description,
       inputSchema: strict(inputSchema),
-      annotations: writeAnnotationsFor(name),
+      annotations,
     },
     handler,
   );

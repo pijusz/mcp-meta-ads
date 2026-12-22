@@ -1,13 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
-  getPageAccessToken,
   graphFetch,
+  optionalPageToken,
   supportsIdempotencyKey,
 } from "@/services/meta-graph-api";
 import { MetaApiError } from "@/utils/errors";
-import { readTool, writeTool } from "@/utils/register-tool";
-import { fail, ok } from "@/utils/tool-response";
+import { OVERWRITE, readTool, writeTool } from "@/utils/register-tool";
+import { IDEMPOTENCY_KEY, JSON_OBJECT, NUMERIC_ID } from "@/utils/schemas";
+import { run } from "@/utils/tool-response";
 
 /**
  * Escape-hatch tools for any Graph API path not covered by the higher-level
@@ -24,15 +25,9 @@ const PARAMS = z
   .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
   .optional();
 
-const PAGE_ID = z
-  .string()
-  .regex(/^\d+$/)
-  .optional()
-  .describe("Call with this Page's access token (lead forms, Page insights, etc.).");
-
-async function pageToken(pageId: string | undefined): Promise<string | undefined> {
-  return pageId ? getPageAccessToken(pageId) : undefined;
-}
+const PAGE_ID = NUMERIC_ID.optional().describe(
+  "Call with this Page's access token (lead forms, Page insights, etc.).",
+);
 
 export function registerRawTools(server: McpServer): void {
   readTool(
@@ -50,14 +45,10 @@ The path may omit the version prefix (the configured version is added). JSON-val
       ),
       page_id: PAGE_ID,
     },
-    async ({ path, params, page_id }) => {
-      try {
-        const accessToken = await pageToken(page_id);
-        return ok(await graphFetch<unknown>(path, { params, accessToken }));
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ path, params, page_id }) => {
+      const accessToken = await optionalPageToken(page_id);
+      return graphFetch<unknown>(path, { params, accessToken });
+    }),
   );
 
   writeTool(
@@ -73,41 +64,31 @@ Use only when you know the exact endpoint shape; mistakes can mutate live accoun
           "e.g. 'act_123/campaigns', '<campaign_id>', 'act_123/customaudiences'.",
         ),
       params: PARAMS.describe("Optional query params."),
-      body: z
-        .record(z.string(), z.unknown())
-        .optional()
-        .describe("Request body (JSON). For most write endpoints this is required."),
+      body: JSON_OBJECT.optional().describe(
+        "Request body (JSON). For most write endpoints this is required.",
+      ),
       page_id: PAGE_ID,
-      idempotency_key: z
-        .string()
-        .min(1)
-        .optional()
-        .describe(
-          "Key from an earlier failed create, to retry it without a duplicate. Only for act_X/campaigns, adsets, ads and adcreatives.",
-        ),
+      idempotency_key: IDEMPOTENCY_KEY.describe(
+        "Key from an earlier failed create, to retry it without a duplicate. Only for act_X/campaigns, adsets, ads and adcreatives.",
+      ),
     },
-    async ({ path, params, body, page_id, idempotency_key }) => {
-      try {
-        // Meta would ignore the key here and could create a duplicate.
-        if (idempotency_key && !supportsIdempotencyKey(path, "POST", body)) {
-          throw new MetaApiError({
-            message:
-              "idempotency_key only works when creating on act_X/campaigns, adsets, ads or adcreatives, without validate_only. Nothing was sent.",
-          });
-        }
-        const accessToken = await pageToken(page_id);
-        const data = await graphFetch<unknown>(path, {
-          method: "POST",
-          params,
-          body,
-          accessToken,
-          idempotencyKey: idempotency_key,
+    run(async ({ path, params, body, page_id, idempotency_key }) => {
+      // Meta would ignore the key here and could create a duplicate.
+      if (idempotency_key && !supportsIdempotencyKey(path, "POST", body)) {
+        throw new MetaApiError({
+          message:
+            "idempotency_key only works when creating on act_X/campaigns, adsets, ads or adcreatives, without validate_only. Nothing was sent.",
         });
-        return ok(data);
-      } catch (err) {
-        return fail(err);
       }
-    },
+      const accessToken = await optionalPageToken(page_id);
+      return graphFetch<unknown>(path, {
+        method: "POST",
+        params,
+        body,
+        accessToken,
+        idempotencyKey: idempotency_key,
+      });
+    }),
   );
 
   writeTool(
@@ -119,18 +100,15 @@ Use only when you know the exact endpoint shape; mistakes can mutate live accoun
       params: PARAMS,
       page_id: PAGE_ID,
     },
-    async ({ path, params, page_id }) => {
-      try {
-        const accessToken = await pageToken(page_id);
-        const data = await graphFetch<unknown>(path, {
-          method: "DELETE",
-          params,
-          accessToken,
-        });
-        return ok(data);
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ path, params, page_id }) => {
+      const accessToken = await optionalPageToken(page_id);
+      return graphFetch<unknown>(path, {
+        method: "DELETE",
+        params,
+        accessToken,
+      });
+    }),
+    // No verb in the name to derive the hints from.
+    OVERWRITE,
   );
 }

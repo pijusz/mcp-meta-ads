@@ -1,17 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { parseCsv } from "@/services/csv";
 import { hashField } from "@/services/pii";
-import {
-  buildAudienceBody,
-  buildUserUpload,
-  newSessionId,
-  normalizeUserInputs,
-} from "@/tools/audiences";
-import { callTool, json, metaError, mockGraph } from "./_harness";
+import { buildAudienceBody, buildUserUpload, readPeople } from "@/tools/audiences";
+import { callTool, isolateGraph, json, metaError, mockGraph } from "./_harness";
 
-const realFetch = globalThis.fetch;
-afterEach(() => {
-  globalThis.fetch = realFetch;
-});
+isolateGraph();
 
 const DAY = 86_400;
 const rule = (type: string, days: number) => ({
@@ -133,15 +129,18 @@ describe("buildUserUpload", () => {
   });
 
   test("session IDs are distinct safe integers", () => {
-    const ids = Array.from({ length: 1000 }, newSessionId);
+    const ids = Array.from(
+      { length: 1000 },
+      () => buildUserUpload({ emails: ["a@b.com"] }).body.session.session_id,
+    );
     expect(new Set(ids).size).toBe(1000);
     expect(ids.every((id) => Number.isSafeInteger(id) && id > 0)).toBe(true);
   });
 
   test("input modes can't be mixed", () => {
-    expect(() => normalizeUserInputs({ emails: ["a"], phones: ["1"] })).toThrow(/one of/);
+    expect(() => buildUserUpload({ emails: ["a"], phones: ["1"] })).toThrow(/one of/);
     expect(() =>
-      normalizeUserInputs({ emails: ["a"], schema: ["FN"], data: [["b"]] }),
+      buildUserUpload({ emails: ["a"], schema: ["FN"], data: [["b"]] }),
     ).toThrow(/one of/);
   });
 });
@@ -177,15 +176,18 @@ describe("audience tools", () => {
     expect(sent[0]!.body.payload.data).toHaveLength(1);
   });
 
-  test("replace is never retried", async () => {
-    const sent = mockGraph(() => metaError(2, undefined, 500));
-    const out = await callTool("replace_audience_users", {
-      audience_id: "7",
-      emails: ["a@b.com"],
-    });
-    expect(sent).toHaveLength(1);
-    expect(sent[0]!.url.pathname).toEndWith("/7/usersreplace");
-    expect(out.data.error.outcome_unknown).toBe(true);
+  // A throttled POST is otherwise retried, and a second batch 1 restarts the replacement.
+  test.each([
+    ["a server error", 2, 500, true],
+    ["a throttle", 80003, 400, undefined],
+  ])("replace is not re-sent after %s", async (_name, code, status, outcome_unknown) => {
+    const args = { audience_id: "7", emails: ["a@b.com"] };
+    const out = await callTool("replace_audience_users", args, () =>
+      metaError(code, undefined, status),
+    );
+    expect(out.sent.map((s) => s.url.pathname)).toEqual(["/v27.0/7/usersreplace"]);
+    expect(out.isError).toBe(true);
+    expect(out.data.error.outcome_unknown).toBe(outcome_unknown);
   });
 
   test("create_lookalike sends a stringified, countryless spec", async () => {
@@ -217,5 +219,74 @@ describe("audience tools", () => {
     const sent = mockGraph(() => json({ success: true }));
     await callTool("update_audience", { audience_id: "7", rule: rule("pixel", 10) });
     expect(sent[0]!.body).toEqual({ rule: JSON.stringify(rule("pixel", 10)) });
+  });
+});
+
+describe("audience files", () => {
+  test("parses quotes, CRLF and a byte order mark", () => {
+    expect(parseCsv('\uFEFFa,b\r\n"x, ""y""",2\r\n\r\n')).toEqual([
+      ["a", "b"],
+      ['x, "y"', "2"],
+    ]);
+    expect(() => parseCsv('a\n"x')).toThrow(/unclosed/);
+  });
+
+  test("maps headers and never quotes data in errors", () => {
+    expect(readPeople("Email Address,Plan\na@b.com,pro")).toEqual({
+      schema: ["EMAIL"],
+      rows: [["a@b.com"]],
+      ignored: ["Plan"],
+    });
+    expect(readPeople("Who\na@b.com", { Who: "EMAIL" }).schema).toEqual(["EMAIL"]);
+    try {
+      readPeople("secret@b.com\nx@b.com");
+      expect.unreachable();
+    } catch (err) {
+      expect((err as Error).message).toContain("header");
+      expect((err as Error).message).not.toContain("secret");
+    }
+  });
+
+  test("uploads hashed batches in one session without returning raw values", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "audience-test-"));
+    try {
+      const file = path.join(dir, "p.csv");
+      const people = Array.from({ length: 10_001 }, (_, i) => `u${i}@example.com`);
+      await writeFile(file, ["email", ...people, "bad-value"].join("\n"));
+      const sent = mockGraph(({ body }) =>
+        json({ num_received: body.payload.data.length, num_invalid_entries: 0 }),
+      );
+      const res = await callTool("upload_audience_file", {
+        audience_id: "5",
+        file_path: file,
+        mode: "replace",
+      });
+      expect(sent.map((s) => s.body.session.last_batch_flag)).toEqual([false, true]);
+      expect(sent.map((s) => s.body.session.batch_seq)).toEqual([1, 2]);
+      expect(new Set(sent.map((s) => s.body.session.session_id)).size).toBe(1);
+      expect(sent[0].url.pathname).toEndWith("/5/usersreplace");
+      expect(sent[0].body.payload.data[0]).toEqual([
+        hashField("EMAIL", "u0@example.com"),
+      ]);
+      expect(res.data).toMatchObject({ rows_in_file: 10_002, num_received: 10_001 });
+      expect(res.text).not.toContain("bad-value");
+      expect(res.text).not.toContain("@example.com");
+    } finally {
+      await rm(dir, { recursive: true });
+    }
+  });
+
+  test("a replacement is not re-sent, and the error says how far it got", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "audience-test-"));
+    try {
+      const file_path = path.join(dir, "p.csv");
+      await writeFile(file_path, "email\na@b.com");
+      const args = { audience_id: "5", file_path, mode: "replace" };
+      const out = await callTool("upload_audience_file", args, () => metaError(80003));
+      expect(out.sent).toHaveLength(1);
+      expect(out.data.error.message).toStartWith("Batch 1 failed after 0 of 1 rows");
+    } finally {
+      await rm(dir, { recursive: true });
+    }
   });
 });

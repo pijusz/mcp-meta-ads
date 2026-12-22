@@ -3,9 +3,10 @@ import { z } from "zod";
 import { graphFetch } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
-import { registerStatusTool } from "@/utils/mutations";
+import { registerDeleteTool, registerStatusTool, updateObject } from "@/utils/mutations";
 import { writeTool } from "@/utils/register-tool";
 import {
+  ACCOUNT_ID,
   assertPromotedObject,
   BID_STRATEGY,
   BUDGET,
@@ -18,7 +19,7 @@ import {
   VALIDATE_ONLY,
   withValidateOnly,
 } from "@/utils/schemas";
-import { fail, ok, stripUndefined } from "@/utils/tool-response";
+import { run, stripUndefined } from "@/utils/tool-response";
 
 /**
  * Campaign mutation tools.
@@ -57,13 +58,8 @@ const SPECIAL_AD_CATEGORY = z.enum([
 /**
  * Drop fields that Meta rejects, ignores, or that introduce legacy-ASC/AAC risk.
  * Called on every create / update body before send.
- *
- * Exported for testing. The function is pure; the test asserts each forbidden
- * field is stripped and that legitimate fields pass through unchanged.
  */
-export function sanitizeCampaignBody(
-  body: Record<string, unknown>,
-): Record<string, unknown> {
+function sanitizeCampaignBody(body: Record<string, unknown>): Record<string, unknown> {
   const {
     // v25.0: removed from campaign creation. Was historically used to opt
     // into legacy ASC ("AUTOMATED_SHOPPING_ADS") and AAC ("AUTOMATED_APP_ADS"),
@@ -84,10 +80,6 @@ interface CampaignCreateResponse {
   id: string;
 }
 
-interface CampaignUpdateResponse {
-  success: boolean;
-}
-
 interface CampaignCopyResponse {
   copied_campaign_id?: string;
   ad_object_ids?: Array<Record<string, string>>;
@@ -104,7 +96,7 @@ export function registerCampaignTools(server: McpServer): void {
 - Advantage+ catalog: objective OUTCOME_SALES with promoted_object { product_catalog_id }.
 - iOS 14+ app campaigns: is_skadnetwork_attribution with promoted_object { application_id, object_store_url }; neither can be changed once live.`,
     {
-      account_id: z.string().describe("Ad account ID, with or without 'act_' prefix."),
+      account_id: ACCOUNT_ID,
       name: z.string().min(1),
       objective: OBJECTIVE,
       status: CREATE_STATUS,
@@ -137,46 +129,40 @@ export function registerCampaignTools(server: McpServer): void {
       idempotency_key: IDEMPOTENCY_KEY,
       extra: EXTRA,
     },
-    async (args) => {
-      try {
-        const actId = normalizeActId(args.account_id);
+    run(async (args) => {
+      const actId = normalizeActId(args.account_id);
 
-        assertPromotedObject(args.promoted_object);
-        if (args.daily_budget !== undefined && args.lifetime_budget !== undefined) {
-          throw new MetaApiError({
-            message: "Pass daily_budget or lifetime_budget, not both.",
-          });
-        }
-
-        // Meta rejects a campaign without a budget unless this flag is explicit.
-        const noCampaignBudget =
-          args.daily_budget === undefined && args.lifetime_budget === undefined;
-        const adsetSharing =
-          args.is_adset_budget_sharing_enabled ?? (noCampaignBudget ? false : undefined);
-
-        const { account_id, extra, validate_only, idempotency_key, ...fields } = args;
-        const body = withValidateOnly(
-          sanitizeCampaignBody({
-            ...stripUndefined({
-              ...fields,
-              is_adset_budget_sharing_enabled: adsetSharing,
-            }),
-            ...extra,
-          }),
-          validate_only,
-        );
-        const res = await graphFetch<CampaignCreateResponse>(`${actId}/campaigns`, {
-          method: "POST",
-          body,
-          idempotencyKey: idempotency_key,
+      assertPromotedObject(args.promoted_object);
+      if (args.daily_budget !== undefined && args.lifetime_budget !== undefined) {
+        throw new MetaApiError({
+          message: "Pass daily_budget or lifetime_budget, not both.",
         });
-        return ok(
-          validate_only ? { validated: true } : { id: res.id, status: args.status },
-        );
-      } catch (err) {
-        return fail(err);
       }
-    },
+
+      // Meta rejects a campaign without a budget unless this flag is explicit.
+      const noCampaignBudget =
+        args.daily_budget === undefined && args.lifetime_budget === undefined;
+      const adsetSharing =
+        args.is_adset_budget_sharing_enabled ?? (noCampaignBudget ? false : undefined);
+
+      const { account_id, extra, validate_only, idempotency_key, ...fields } = args;
+      const body = withValidateOnly(
+        sanitizeCampaignBody({
+          ...stripUndefined({
+            ...fields,
+            is_adset_budget_sharing_enabled: adsetSharing,
+          }),
+          ...extra,
+        }),
+        validate_only,
+      );
+      const res = await graphFetch<CampaignCreateResponse>(`${actId}/campaigns`, {
+        method: "POST",
+        body,
+        idempotencyKey: idempotency_key,
+      });
+      return validate_only ? { validated: true } : { id: res.id, status: args.status };
+    }),
   );
 
   writeTool(
@@ -206,31 +192,18 @@ migrate_to_advantage_plus converts a legacy Advantage+ shopping/app campaign, ke
       validate_only: VALIDATE_ONLY,
       extra: EXTRA,
     },
-    async (args) => {
-      try {
-        const { campaign_id, extra, validate_only, ...rest } = args;
-        assertPromotedObject(rest.promoted_object);
-        const body = sanitizeCampaignBody({
-          ...stripUndefined(rest),
-          ...(extra ?? {}),
-        });
-        if (Object.keys(body).length === 0) {
-          return fail(new MetaApiError({ message: "No fields to update." }));
-        }
-        const res = await graphFetch<CampaignUpdateResponse>(campaign_id, {
-          method: "POST",
-          body: withValidateOnly(body, validate_only),
-          repeatable: true,
-        });
-        return ok({
-          campaign_id,
-          success: res.success ?? true,
-          ...(validate_only && { validated: true }),
-        });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async (args) => {
+      const { campaign_id, extra, validate_only, ...rest } = args;
+      assertPromotedObject(rest.promoted_object);
+      const body = sanitizeCampaignBody({
+        ...stripUndefined(rest),
+        ...(extra ?? {}),
+      });
+      return {
+        campaign_id,
+        ...(await updateObject(campaign_id, body, { validateOnly: validate_only })),
+      };
+    }),
   );
 
   registerStatusTool(server, {
@@ -260,24 +233,12 @@ migrate_to_advantage_plus converts a legacy Advantage+ shopping/app campaign, ke
     idField: "campaign_id",
   });
 
-  writeTool(
-    server,
-    "delete_campaign",
-    `⚠️ WRITE OPERATION — Soft-delete a campaign. Meta's API marks the object as DELETED; it still appears in some reports for ~6 months but cannot be edited or resumed. To stop spend without losing the object, use archive_campaign instead.`,
-    {
-      campaign_id: z.string().describe("Campaign ID to delete."),
-    },
-    async ({ campaign_id }) => {
-      try {
-        const res = await graphFetch<{ success?: boolean }>(campaign_id, {
-          method: "DELETE",
-        });
-        return ok({ campaign_id, deleted: res.success ?? true });
-      } catch (err) {
-        return fail(err);
-      }
-    },
-  );
+  registerDeleteTool(server, {
+    name: "delete_campaign",
+    description: `⚠️ WRITE OPERATION — Soft-delete a campaign. Meta's API marks the object as DELETED; it still appears in some reports for ~6 months but cannot be edited or resumed. To stop spend without losing the object, use archive_campaign instead.`,
+    inputSchema: { campaign_id: z.string().describe("Campaign ID to delete.") },
+    idField: "campaign_id",
+  });
 
   writeTool(
     server,
@@ -302,30 +263,26 @@ By default, only the campaign object is copied; pass deep_copy=true to also copy
       start_time: z.string().optional(),
       end_time: z.string().optional(),
     },
-    async (args) => {
-      try {
-        const body: Record<string, unknown> = {
-          deep_copy: args.deep_copy,
-          status_option: args.status_option,
-        };
-        if (args.migrate_to_advantage_plus) body.migrate_to_advantage_plus = true;
-        if (args.rename_suffix) {
-          body.rename_options = { rename_suffix: args.rename_suffix };
-        }
-        if (args.start_time) body.start_time = args.start_time;
-        if (args.end_time) body.end_time = args.end_time;
-        const res = await graphFetch<CampaignCopyResponse>(`${args.campaign_id}/copies`, {
-          method: "POST",
-          body,
-        });
-        return ok({
-          source_campaign_id: args.campaign_id,
-          copied_campaign_id: res.copied_campaign_id,
-          ad_object_ids: res.ad_object_ids,
-        });
-      } catch (err) {
-        return fail(err);
+    run(async (args) => {
+      const body: Record<string, unknown> = {
+        deep_copy: args.deep_copy,
+        status_option: args.status_option,
+      };
+      if (args.migrate_to_advantage_plus) body.migrate_to_advantage_plus = true;
+      if (args.rename_suffix) {
+        body.rename_options = { rename_suffix: args.rename_suffix };
       }
-    },
+      if (args.start_time) body.start_time = args.start_time;
+      if (args.end_time) body.end_time = args.end_time;
+      const res = await graphFetch<CampaignCopyResponse>(`${args.campaign_id}/copies`, {
+        method: "POST",
+        body,
+      });
+      return {
+        source_campaign_id: args.campaign_id,
+        copied_campaign_id: res.copied_campaign_id,
+        ad_object_ids: res.ad_object_ids,
+      };
+    }),
   );
 }

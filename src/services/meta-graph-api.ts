@@ -12,7 +12,8 @@ import { log } from "@/utils/logger";
 
 const BASE = "https://graph.facebook.com";
 
-export type QueryValue = string | number | boolean | string[] | undefined;
+/** Objects and arrays are sent as JSON. Lists Meta wants comma-separated are strings. */
+export type QueryValue = string | number | boolean | object | undefined;
 
 export interface GraphRequestOptions {
   method?: "GET" | "POST" | "DELETE";
@@ -36,7 +37,7 @@ export interface GraphRequestOptions {
   accessToken?: string;
 }
 
-function sleep(ms: number): Promise<void> {
+export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
@@ -51,7 +52,10 @@ function buildUrl(path: string, opts: GraphRequestOptions): string {
 
   for (const [key, value] of Object.entries(opts.params ?? {})) {
     if (value === undefined || value === null) continue;
-    url.searchParams.set(key, Array.isArray(value) ? value.join(",") : String(value));
+    url.searchParams.set(
+      key,
+      typeof value === "object" ? JSON.stringify(value) : String(value),
+    );
   }
 
   // The proof must be derived from whichever token authorizes the call.
@@ -333,6 +337,13 @@ export async function getPageAccessToken(pageId: string): Promise<string> {
   }
   cacheSet(key, res.access_token, 60 * 60 * 1000);
   return res.access_token;
+}
+
+/** The Page's token when a tool got a `page_id`, else the default System User token. */
+export async function optionalPageToken(
+  pageId: string | undefined,
+): Promise<string | undefined> {
+  return pageId ? getPageAccessToken(pageId) : undefined;
 }
 
 /**

@@ -3,6 +3,31 @@ import { MetaApiError } from "@/utils/errors";
 
 /** Input fields shared by the campaign, ad set and ad tools (values: v27 SDK spec). */
 
+export const ACCOUNT_ID = z
+  .string()
+  .describe("Ad account ID, with or without 'act_' prefix.");
+
+export const NUMERIC_ID = z.string().regex(/^\d+$/, "Must be a numeric ID.");
+
+/** Page input for list tools. Resources call the same thing `?cursor=`. */
+export const AFTER = z
+  .string()
+  .optional()
+  .describe("next_cursor from the previous page.");
+
+/** Where a conversion happened (Conversions API events and custom conversions). */
+export const ACTION_SOURCE = z.enum([
+  "email",
+  "website",
+  "phone_call",
+  "chat",
+  "physical_store",
+  "system_generated",
+  "business_messaging",
+  "other",
+  "app",
+]);
+
 export const STATUS = z.enum(["ACTIVE", "PAUSED", "ARCHIVED", "DELETED"]);
 
 export const CREATE_STATUS = z
@@ -105,6 +130,17 @@ export function assertPromotedObject(po: PromotedObject | undefined): void {
       message:
         "promoted_object.pixel_id needs custom_event_type (e.g. 'PURCHASE', 'LEAD'), or custom_conversion_id.",
     });
+  }
+}
+
+/** Empty strings and empty arrays count as not passed. */
+export function assertExactlyOne(args: Record<string, unknown>, ...keys: string[]): void {
+  const given = keys.filter((key) => {
+    const value = args[key];
+    return Array.isArray(value) ? value.length > 0 : Boolean(value);
+  });
+  if (given.length !== 1) {
+    throw new MetaApiError({ message: `Pass exactly one of ${keys.join(" / ")}.` });
   }
 }
 

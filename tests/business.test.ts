@@ -1,119 +1,55 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { fetchBmEdges } from "@/tools/business";
+import { describe, expect, test } from "bun:test";
+import { callTool, isolateGraph } from "./_harness";
 
-interface Captured {
-  url: string;
-}
+isolateGraph();
 
-process.env.META_ADS_ENV_FILE = "/tmp/mcp-meta-ads-test-no-such-file.env";
-process.env.META_ADS_ACCESS_TOKEN = "test-token";
-process.env.META_ADS_APP_SECRET = "";
-
-const originalFetch = globalThis.fetch;
-
-function stubFetch(responder: (url: string) => unknown): {
-  captured: Captured[];
-  restore: () => void;
-} {
-  const captured: Captured[] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const url = typeof input === "string" ? input : input.toString();
-    captured.push({ url });
-    const body = responder(url);
-    return new Response(JSON.stringify(body), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  }) as unknown as typeof fetch;
-  return {
-    captured,
-    restore: () => {
-      globalThis.fetch = originalFetch;
-    },
-  };
-}
-
-afterEach(() => {
-  globalThis.fetch = originalFetch;
+const page = (ids: string[], after?: string) => ({
+  data: ids.map((id) => ({ id })),
+  ...(after && { paging: { cursors: { after }, next: "https://next" } }),
 });
 
-describe("fetchBmEdges — owned/client edge composition", () => {
-  test("OWNED only calls /owned_X, not /client_X", async () => {
-    const { captured } = stubFetch(() => ({ data: [{ id: "act_1" }] }));
-    const out = await fetchBmEdges<{ id: string }>(
-      "biz_999",
-      "ad_accounts",
-      "OWNED",
-      "id",
-      50,
-    );
-    expect(captured).toHaveLength(1);
-    expect(captured[0].url).toContain("/biz_999/owned_ad_accounts");
-    expect(out.data.map((r) => r.id)).toEqual(["act_1"]);
+describe("Business Manager assets", () => {
+  test.each([
+    ["list_business_ad_accounts", undefined, ["owned_ad_accounts"]],
+    ["list_business_pages", "CLIENT", ["client_pages"]],
+    ["list_business_pixels", "BOTH", ["owned_pixels", "client_pixels"]],
+  ])("%s with ownership %s reads %j", async (name, ownership, edges) => {
+    const { sent } = await callTool(name, { business_id: "9", ownership });
+    expect(sent.map((s) => s.url.pathname)).toEqual(edges.map((e) => `/v27.0/9/${e}`));
   });
 
-  test("CLIENT only calls /client_X, not /owned_X", async () => {
-    const { captured } = stubFetch(() => ({ data: [{ id: "act_2" }] }));
-    const out = await fetchBmEdges<{ id: string }>(
-      "biz_999",
-      "pages",
-      "CLIENT",
-      "id",
-      50,
+  test("BOTH removes assets that appear on both edges", async () => {
+    const { data } = await callTool(
+      "list_business_ad_accounts",
+      { business_id: "9", ownership: "BOTH" },
+      (s) => page(s.url.pathname.includes("/owned_") ? ["A", "B"] : ["B", "C"]),
     );
-    expect(captured).toHaveLength(1);
-    expect(captured[0].url).toContain("/biz_999/client_pages");
-    expect(out.data.map((r) => r.id)).toEqual(["act_2"]);
-  });
-
-  test("BOTH calls both edges and dedupes IDs that appear in both", async () => {
-    const { captured } = stubFetch((url) => {
-      if (url.includes("/owned_")) return { data: [{ id: "act_A" }, { id: "act_B" }] };
-      if (url.includes("/client_")) return { data: [{ id: "act_B" }, { id: "act_C" }] };
-      return { data: [] };
-    });
-    const out = await fetchBmEdges<{ id: string }>(
-      "biz_999",
-      "ad_accounts",
-      "BOTH",
-      "id",
-      50,
-    );
-    expect(captured).toHaveLength(2);
-    expect(out.data.map((r) => r.id).sort()).toEqual(["act_A", "act_B", "act_C"]);
-  });
-
-  test("pixels edge name is composed correctly", async () => {
-    const { captured } = stubFetch(() => ({ data: [] }));
-    await fetchBmEdges<{ id: string }>("biz_999", "pixels", "OWNED", "id", 50);
-    expect(captured[0].url).toContain("/biz_999/owned_pixels");
+    expect(data).toEqual(page(["A", "B", "C"]));
   });
 
   test("BOTH keeps a cursor per edge and skips the exhausted one", async () => {
-    const page = (id: string, after?: string) => ({
-      data: [{ id }],
-      ...(after && { paging: { cursors: { after }, next: "https://next" } }),
-    });
-    const { captured } = stubFetch((url) => {
-      if (url.includes("/owned_")) return page("act_A", "o&1=");
-      return page("act_B");
-    });
-    const first = await fetchBmEdges("biz_999", "ad_accounts", "BOTH", "id", 1);
-    expect(first.next_cursor).toBeDefined();
-
-    captured.length = 0;
-    await fetchBmEdges("biz_999", "ad_accounts", "BOTH", "id", 1, first.next_cursor);
-    expect(captured).toHaveLength(1);
-    expect(captured[0].url).toContain("/owned_ad_accounts");
-    expect(new URL(captured[0].url).searchParams.get("after")).toBe("o&1=");
+    const args = { business_id: "9", ownership: "BOTH", limit: 1 };
+    const first = await callTool("list_business_ad_accounts", args, (s) =>
+      s.url.pathname.includes("/owned_") ? page(["A"], "o&1=") : page(["B"]),
+    );
+    const { next_cursor } = first.data;
+    const second = await callTool(
+      "list_business_ad_accounts",
+      { ...args, after: next_cursor },
+      () => page(["C"]),
+    );
+    expect(second.sent).toHaveLength(1);
+    expect(second.sent[0]!.url.pathname).toEndWith("/owned_ad_accounts");
+    expect(second.sent[0]!.url.searchParams.get("after")).toBe("o&1=");
+    expect(second.data).toEqual(page(["C"]));
   });
 
-  test("no next_cursor on the last page; a foreign cursor is rejected", async () => {
-    stubFetch(() => ({ data: [{ id: "1" }] }));
-    const out = await fetchBmEdges("biz_999", "pages", "OWNED", "id", 1);
-    expect(out).toEqual({ data: [{ id: "1" }] });
-    await expect(
-      fetchBmEdges("biz_999", "pages", "OWNED", "id", 1, "client=abc"),
-    ).rejects.toThrow("Invalid cursor");
+  test("a cursor from another ownership is rejected", async () => {
+    const { data, sent } = await callTool("list_business_pages", {
+      business_id: "9",
+      after: "client=abc",
+    });
+    expect(data.error.message).toContain("Invalid cursor");
+    expect(sent).toHaveLength(0);
   });
 });

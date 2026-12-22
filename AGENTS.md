@@ -70,7 +70,7 @@ Meta returns minimal fields by default. **Always pass `?fields=...`** with exact
 
 ### Pagination
 
-Cursor-based. Reads return one page + `next_cursor`. Caller passes `cursor` on the next call. Insights are the exception: they follow pages up to `limit`.
+Cursor-based. Reads return one page + `next_cursor`. On the next call, tools take it as `after` (`AFTER` in `utils/schemas.ts`) and resources as `?cursor=`. Insights are the exception: they follow pages up to `limit`.
 
 ### Date ranges (insights)
 
@@ -98,8 +98,8 @@ Timeout/poll cadence is configurable via `META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS` / 
 
 1. Create or edit a file in `src/tools/`
 2. Export a `registerXTools(server: McpServer)` function
-3. Register via `readTool` / `writeTool` (`utils/register-tool.ts`, wraps `server.registerTool`). MCP annotations are derived from the tool name; check `annotationsFor` when you add a new prefix, since unknown names default to destructive. Arguments are strict: unknown ones are rejected
-4. Wrap handlers in `run()` or return `ok()` / `fail()`. Reuse inputs from `utils/schemas.ts`
+3. Register via `readTool` / `writeTool` (`utils/register-tool.ts`, wraps `server.registerTool`). MCP annotations come from the verb the name starts with, and unknown verbs default to destructive. When the verb misleads, pass annotations as the last argument. Arguments are strict: unknown ones are rejected
+4. Wrap handlers in `run()`. Reuse inputs from `utils/schemas.ts`, and `updateObject`, `registerStatusTool` and `registerDeleteTool` from `utils/mutations.ts`: they handle safe retries and failures reported inside a 200
 5. Import and call registration in `src/tools/index.ts`
 6. Mutation tool descriptions start with **⚠️ WRITE OPERATION**
 7. Add the tool to the README table; `tests/docs.test.ts` checks it

@@ -1,11 +1,8 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { compactRows, prepareQuery, runInsights } from "@/services/insights";
-import { callTool, json, metaError, mockGraph } from "./_harness";
+import { describe, expect, test } from "bun:test";
+import { runInsights } from "@/services/insights";
+import { callTool, isolateGraph, json, metaError, mockGraph } from "./_harness";
 
-const realFetch = globalThis.fetch;
-afterEach(() => {
-  globalThis.fetch = realFetch;
-});
+isolateGraph();
 
 const rows = (n: number, from = 0) =>
   Array.from({ length: n }, (_, i) => ({ campaign_id: String(from + i) }));
@@ -39,16 +36,17 @@ test("falls back to async on Meta's documented too-large subcode", async () => {
     if (s.url.pathname.endsWith("/9/insights")) return json({ data: rows(1) });
     return metaError(100, 1487534);
   });
-  process.env.META_ADS_INSIGHTS_ASYNC_POLL_MS = "250";
   const res = await runInsights("act_1", {});
   expect(res).toMatchObject({ mode: "async", report_run_id: "9" });
   expect(sent.some((s) => s.method === "POST")).toBe(true);
-}, 10_000);
+});
 
-describe("prepareQuery", () => {
-  test("reports every repair", () => {
-    const { query, notes } = prepareQuery({ breakdowns: ["dma", "platform_position"] });
-    expect(query.breakdowns?.sort()).toEqual([
+describe("query checks", () => {
+  test("reports every repair", async () => {
+    const sent = mockGraph();
+    const breakdowns = ["dma", "platform_position"];
+    const { notes } = await runInsights("act_1", { breakdowns });
+    expect(sent[0]!.url.searchParams.get("breakdowns")?.split(",").sort()).toEqual([
       "comscore_market",
       "platform_position",
       "publisher_platform",
@@ -56,13 +54,18 @@ describe("prepareQuery", () => {
     expect(notes).toHaveLength(2);
   });
 
-  test("rejects windows without data and ambiguous dates", () => {
-    expect(() => prepareQuery({ action_attribution_windows: ["7d_view"] })).toThrow(
-      "7d_view",
-    );
-    expect(() =>
-      prepareQuery({ date_preset: "today", time_range: { since: "a", until: "b" } }),
-    ).toThrow("not both");
+  test("rejects windows without data and ambiguous dates", async () => {
+    const sent = mockGraph();
+    await expect(
+      runInsights("act_1", { action_attribution_windows: ["7d_view"] }),
+    ).rejects.toThrow("7d_view");
+    await expect(
+      runInsights("act_1", {
+        date_preset: "today",
+        time_range: { since: "a", until: "b" },
+      }),
+    ).rejects.toThrow("not both");
+    expect(sent).toHaveLength(0);
   });
 
   test("leaves attribution to the ad set by default", async () => {
@@ -72,27 +75,30 @@ describe("prepareQuery", () => {
   });
 });
 
-describe("compactRows", () => {
-  const types = (actions: any[]) =>
-    (compactRows([{ actions }])[0]!.actions as any[]).map((a) => a.action_type);
+describe("compact", () => {
+  const types = async (actions: any[]) => {
+    mockGraph(() => ({ data: [{ actions }] }));
+    const { data } = await runInsights("act_1", { compact: true });
+    return (data[0]!.actions as any[]).map((a) => a.action_type);
+  };
 
-  test("keeps pixel events and custom conversions", () => {
+  test("keeps pixel events and custom conversions", async () => {
     const actions = [
       { action_type: "offsite_conversion.fb_pixel_purchase", value: "3" },
       { action_type: "offsite_conversion.custom.42", value: "2" },
       { action_type: "omni_purchase", value: "3" },
     ];
-    expect(types(actions)).toEqual([
+    expect(await types(actions)).toEqual([
       "offsite_conversion.fb_pixel_purchase",
       "offsite_conversion.custom.42",
     ]);
   });
 
-  test("keeps an omni total that differs from its sources", () => {
+  test("keeps an omni total that differs from its sources", async () => {
     const actions = [
       { action_type: "offsite_conversion.fb_pixel_purchase", value: "3" },
       { action_type: "omni_purchase", value: "5" },
     ];
-    expect(types(actions)).toContain("omni_purchase");
+    expect(await types(actions)).toContain("omni_purchase");
   });
 });

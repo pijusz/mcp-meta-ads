@@ -3,15 +3,17 @@ import { z } from "zod";
 import { graphFetch } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
+import { registerDeleteTool, updateObject } from "@/utils/mutations";
 import { writeTool } from "@/utils/register-tool";
 import {
+  ACCOUNT_ID,
   EXTRA,
   IDEMPOTENCY_KEY,
   JSON_OBJECT,
   VALIDATE_ONLY,
   withValidateOnly,
 } from "@/utils/schemas";
-import { assertHasFields, run, stripUndefined } from "@/utils/tool-response";
+import { run, stripUndefined } from "@/utils/tool-response";
 
 /** Creative assembly. Media upload lives in tools/media.ts. */
 
@@ -154,10 +156,14 @@ export function withAdvantage(
 /** Validate and create a creative. Shared with create_dpa_creative. */
 export async function postCreative(
   accountId: string,
-  body: Body,
+  creative: Body,
   opts: { validate_only?: boolean; idempotency_key?: string },
 ): Promise<Body> {
-  assertCreativeSpec(body);
+  assertCreativeSpec(creative);
+  const body = { ...creative };
+  if (typeof body.url_tags === "string") {
+    body.url_tags = body.url_tags.replace(/^\?/, "");
+  }
   const res = await graphFetch<{ id?: string }>(
     `${normalizeActId(accountId)}/adcreatives`,
     {
@@ -208,7 +214,7 @@ Existing post: object_story_id 'PAGEID_POSTID', or source_instagram_media_id + i
 
 From v27 Meta may show catalog products on eligible ads unless product_extensions is OPT_OUT. Enhancements can't be changed after creation. Create ads that use AI-generated features PAUSED and check preview_ad first.`,
     {
-      account_id: z.string(),
+      account_id: ACCOUNT_ID,
       name: z.string().min(1).optional(),
       object_story_spec: JSON_OBJECT.optional().describe(
         "Page / Instagram identity plus link_data, video_data, photo_data or template_data.",
@@ -290,9 +296,6 @@ From v27 Meta may show catalog products on eligible ads unless product_extension
           message: `A creative needs one of: ${SOURCES.join(", ")}. To reuse a creative, pass creative: { creative_id } to create_ad.`,
         });
       }
-      if (typeof merged.url_tags === "string") {
-        merged.url_tags = merged.url_tags.replace(/^\?/, "");
-      }
       const body = withAdvantage(merged, advantage_plus, creative_features);
       return await postCreative(account_id, body, { validate_only, idempotency_key });
     }),
@@ -311,27 +314,18 @@ From v27 Meta may show catalog products on eligible ads unless product_extension
         .describe("[{ name }] or [{ id }]. Replaces the current labels."),
     },
     run(async ({ creative_id, ...fields }) => {
-      const body = stripUndefined(fields);
-      assertHasFields(body);
-      const res = await graphFetch<{ success?: boolean }>(creative_id, {
-        method: "POST",
-        body,
-        repeatable: true,
-      });
-      return { creative_id, success: res.success ?? true };
+      return {
+        creative_id,
+        ...(await updateObject(creative_id, stripUndefined(fields))),
+      };
     }),
   );
 
-  writeTool(
-    server,
-    "delete_creative",
-    "⚠️ WRITE OPERATION — Delete an ad creative. Creatives in use by ads can't be deleted; archive the ads first.",
-    { creative_id: z.string() },
-    run(async ({ creative_id }) => {
-      const res = await graphFetch<{ success?: boolean }>(creative_id, {
-        method: "DELETE",
-      });
-      return { creative_id, deleted: res.success ?? true };
-    }),
-  );
+  registerDeleteTool(server, {
+    name: "delete_creative",
+    description:
+      "⚠️ WRITE OPERATION — Delete an ad creative. Creatives in use by ads can't be deleted; archive the ads first.",
+    inputSchema: { creative_id: z.string() },
+    idField: "creative_id",
+  });
 }

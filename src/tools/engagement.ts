@@ -1,8 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { getPageAccessToken, graphFetch, graphPaginate } from "@/services/meta-graph-api";
+import {
+  getPageAccessToken,
+  graphFetch,
+  graphPaginate,
+  optionalPageToken,
+} from "@/services/meta-graph-api";
 import { readTool } from "@/utils/register-tool";
-import { fail, ok } from "@/utils/tool-response";
+import { AFTER, NUMERIC_ID } from "@/utils/schemas";
+import { run } from "@/utils/tool-response";
 
 /**
  * Page engagement reads — comments on posts, post insights, page insights.
@@ -13,15 +19,13 @@ import { fail, ok } from "@/utils/tool-response";
  */
 
 /** Page ID from a '{page_id}_{post_id}' ID; Instagram media IDs carry none. */
-export function pageIdFromPostId(postId: string): string | undefined {
+function pageIdFromPostId(postId: string): string | undefined {
   return /^(\d+)_\d+$/.exec(postId)?.[1];
 }
 
-const PAGE_ID = z
-  .string()
-  .regex(/^\d+$/)
-  .optional()
-  .describe("Page that owns the post. Only needed when post_id has no page prefix.");
+const PAGE_ID = NUMERIC_ID.optional().describe(
+  "Page that owns the post. Only needed when post_id has no page prefix.",
+);
 
 const PAGE_INSIGHTS_PERIOD = z.enum(["day", "days_28", "week", "month", "lifetime"]);
 
@@ -42,10 +46,7 @@ Returns top-level comments by default. Pass include_replies=true to also fetch n
         ),
       page_id: PAGE_ID,
       limit: z.number().int().min(1).max(100).default(25),
-      after: z
-        .string()
-        .optional()
-        .describe("Pagination cursor (`paging.cursors.after`)."),
+      after: AFTER,
       include_replies: z
         .boolean()
         .default(false)
@@ -59,29 +60,24 @@ Returns top-level comments by default. Pass include_replies=true to also fetch n
           "Override default fields. Defaults: id,message,from{id,name},created_time,like_count,comment_count,parent.",
         ),
     },
-    async (args) => {
-      try {
-        const baseFields =
-          args.fields ??
-          "id,message,from{id,name},created_time,like_count,comment_count,parent";
-        const fields = args.include_replies
-          ? `${baseFields},comments{${baseFields}}`
-          : baseFields;
-        const pageId = args.page_id ?? pageIdFromPostId(args.post_id);
-        // The System User token can read some comments too, so a missing Page
-        // role is not a reason to give up.
-        const accessToken = pageId
-          ? await getPageAccessToken(pageId).catch(() => undefined)
-          : undefined;
-        const page = await graphPaginate(`${args.post_id}/comments`, {
-          params: { fields, limit: args.limit, after: args.after },
-          accessToken,
-        });
-        return ok(page);
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async (args) => {
+      const baseFields =
+        args.fields ??
+        "id,message,from{id,name},created_time,like_count,comment_count,parent";
+      const fields = args.include_replies
+        ? `${baseFields},comments{${baseFields}}`
+        : baseFields;
+      const pageId = args.page_id ?? pageIdFromPostId(args.post_id);
+      // The System User token can read some comments too, so a missing Page
+      // role is not a reason to give up.
+      const accessToken = pageId
+        ? await getPageAccessToken(pageId).catch(() => undefined)
+        : undefined;
+      return graphPaginate(`${args.post_id}/comments`, {
+        params: { fields, limit: args.limit, after: args.after },
+        accessToken,
+      });
+    }),
   );
 
   readTool(
@@ -105,21 +101,16 @@ post_impressions / post_impressions_unique are deprecated above Graph API v25 (u
         ])
         .describe("Metric names to fetch. Each returns its own series."),
     },
-    async ({ post_id, page_id, metrics }) => {
-      try {
-        const pageId = page_id ?? pageIdFromPostId(post_id);
-        const accessToken = pageId ? await getPageAccessToken(pageId) : undefined;
-        const res = await graphFetch<{
-          data?: Array<{ name: string; period?: string; values?: unknown[] }>;
-        }>(`${post_id}/insights`, {
-          params: { metric: metrics.join(",") },
-          accessToken,
-        });
-        return ok({ data: res.data ?? [] });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ post_id, page_id, metrics }) => {
+      const accessToken = await optionalPageToken(page_id ?? pageIdFromPostId(post_id));
+      const res = await graphFetch<{
+        data?: Array<{ name: string; period?: string; values?: unknown[] }>;
+      }>(`${post_id}/insights`, {
+        params: { metric: metrics.join(",") },
+        accessToken,
+      });
+      return { data: res.data ?? [] };
+    }),
   );
 
   readTool(
@@ -145,22 +136,18 @@ Meta has retired many legacy Page metrics on all versions (page_impressions, pag
         .optional()
         .describe("ISO date or Unix timestamp. Defaults to now."),
     },
-    async (args) => {
-      try {
-        const accessToken = await getPageAccessToken(args.page_id);
-        const params: Record<string, string | number> = {
-          metric: args.metrics.join(","),
-          period: args.period,
-        };
-        if (args.since) params.since = args.since;
-        if (args.until) params.until = args.until;
-        const res = await graphFetch<{
-          data?: Array<{ name: string; values?: unknown[] }>;
-        }>(`${args.page_id}/insights`, { params, accessToken });
-        return ok({ data: res.data ?? [] });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async (args) => {
+      const accessToken = await getPageAccessToken(args.page_id);
+      const params: Record<string, string | number> = {
+        metric: args.metrics.join(","),
+        period: args.period,
+      };
+      if (args.since) params.since = args.since;
+      if (args.until) params.until = args.until;
+      const res = await graphFetch<{
+        data?: Array<{ name: string; values?: unknown[] }>;
+      }>(`${args.page_id}/insights`, { params, accessToken });
+      return { data: res.data ?? [] };
+    }),
   );
 }

@@ -6,8 +6,17 @@ import { graphFetch, graphPaginate } from "@/services/meta-graph-api";
 import { localFileSize } from "@/services/upload";
 import { ADVANTAGE_FIELDS, postCreative, withAdvantage } from "@/tools/creatives";
 import { MetaApiError } from "@/utils/errors";
-import { readTool, writeTool } from "@/utils/register-tool";
-import { EXTRA, IDEMPOTENCY_KEY, JSON_OBJECT, VALIDATE_ONLY } from "@/utils/schemas";
+import { registerDeleteTool } from "@/utils/mutations";
+import { OVERWRITE, readTool, writeTool } from "@/utils/register-tool";
+import {
+  ACCOUNT_ID,
+  AFTER,
+  assertExactlyOne,
+  EXTRA,
+  IDEMPOTENCY_KEY,
+  JSON_OBJECT,
+  VALIDATE_ONLY,
+} from "@/utils/schemas";
 import { run, stripUndefined } from "@/utils/tool-response";
 
 /**
@@ -26,7 +35,7 @@ const MAX_REPORTED_ITEMS = 50;
 
 const PAGE = {
   limit: z.number().int().min(1).max(100).default(50),
-  cursor: z.string().optional().describe("next_cursor from the previous page."),
+  after: AFTER,
 };
 
 const VERTICALS = [
@@ -120,18 +129,56 @@ interface ItemsBatchResponse {
 const UPLOAD_FIELDS =
   "id,start_time,end_time,error_count,warning_count,num_detected_items,num_persisted_items,num_invalid_items,num_deleted_items";
 
+/** Inputs that make up the body of a catalog ad creative. */
+const DPA_FIELDS = {
+  name: z.string().min(1).describe("Internal creative name."),
+  page_id: z.string(),
+  instagram_user_id: z.string().optional(),
+  product_set_id: z.string(),
+  link: z
+    .string()
+    .url()
+    .describe(
+      "Your shop's URL, for the end card. No tokens; products use their catalog link.",
+    ),
+  message: z.string().describe("Primary text."),
+  headline_name: z.string().default("{{product.name}}"),
+  description: z.string().optional(),
+  call_to_action_type: z
+    .string()
+    .default("SHOP_NOW")
+    .describe("SHOP_NOW, LEARN_MORE, BUY_NOW, GET_OFFER, BOOK_TRAVEL, SIGN_UP..."),
+  template_url_spec: JSON_OBJECT.optional().describe(
+    "Per-product URLs: { web: { url: 'https://t.example/?id={{product.retailer_id | urlencode}}' } }. Also ios / android deep links.",
+  ),
+  force_single_link: z.boolean().optional().describe("Single image instead of carousel."),
+  show_multiple_images: z
+    .boolean()
+    .optional()
+    .describe("Needs force_single_link true and multi_share_end_card false."),
+  multi_share_end_card: z.boolean().optional().describe("Carousel end card."),
+  child_attachments: z
+    .array(JSON_OBJECT)
+    .optional()
+    .describe("Static cards to mix with products."),
+  asset_feed_spec: JSON_OBJECT.optional().describe(
+    "Let Meta choose the format: { optimization_type: 'FORMAT_AUTOMATION', ad_formats: ['CAROUSEL', 'COLLECTION'] }.",
+  ),
+  url_tags: z.string().optional().describe("E.g. 'utm_source=meta'."),
+};
+
 export function registerCatalogTools(server: McpServer): void {
   readTool(
     server,
     "list_catalogs",
     "List product catalogs owned by a Business Manager. Returns { data, next_cursor? }.",
     { business_id: z.string().describe("Business Manager ID."), ...PAGE },
-    run(({ business_id, limit, cursor }) =>
+    run(({ business_id, limit, after }) =>
       graphPaginate(`${business_id}/owned_product_catalogs`, {
         params: {
           fields: "id,name,vertical,product_count,store_catalog_settings",
           limit,
-          cursor,
+          after,
         },
       }),
     ),
@@ -142,9 +189,9 @@ export function registerCatalogTools(server: McpServer): void {
     "list_product_sets",
     "List the product sets (subsets that ads can promote) in a catalog. Returns { data, next_cursor? }.",
     { catalog_id: z.string(), ...PAGE },
-    run(({ catalog_id, limit, cursor }) =>
+    run(({ catalog_id, limit, after }) =>
       graphPaginate(`${catalog_id}/product_sets`, {
-        params: { fields: "id,name,filter,product_count", limit, cursor },
+        params: { fields: "id,name,filter,product_count", limit, after },
       }),
     ),
   );
@@ -214,14 +261,14 @@ Runs asynchronously: pass the returned handle to check_catalog_batch. Up to ${MA
       item_type: z.enum(ITEM_TYPES).default("PRODUCT_ITEM"),
     },
     run(async ({ catalog_id, ...batch }) => {
-      const { body } = prepareItemsBatch(batch);
       const res = await graphFetch<ItemsBatchResponse>(`${catalog_id}/items_batch`, {
         method: "POST",
-        body,
+        body: prepareItemsBatch(batch),
         timeout: 55_000,
       });
       return summarizeItemsBatch(res);
     }),
+    OVERWRITE,
   );
 
   readTool(
@@ -265,16 +312,9 @@ Runs asynchronously: pass the returned handle to check_catalog_batch. Up to ${MA
         .optional()
         .describe("E.g. 'da' (catalog ads), 'shops', 'whatsapp'."),
     },
-    run(async ({ catalog_id, ...filters }) => {
-      // This edge wants JSON arrays, where graphFetch would join with commas.
-      const params = Object.fromEntries(
-        Object.entries(filters).map(([key, value]) => [
-          key,
-          value && JSON.stringify(value),
-        ]),
-      );
-      return await graphPaginate(`${catalog_id}/diagnostics`, { params });
-    }),
+    run(({ catalog_id, ...filters }) =>
+      graphPaginate(`${catalog_id}/diagnostics`, { params: filters }),
+    ),
   );
 
   writeTool(
@@ -334,10 +374,9 @@ update_only true creates and updates items. update_only false replaces the feed:
       username: z.string().optional().describe("If the URL needs a login."),
       password: z.string().optional(),
     },
-    run(async ({ feed_id, file_path, ...fields }) => {
-      if (Boolean(fields.url) === Boolean(file_path)) {
-        throw new MetaApiError({ message: "Provide exactly one of url / file_path." });
-      }
+    run(async (args) => {
+      assertExactlyOne(args, "url", "file_path");
+      const { feed_id, file_path, ...fields } = args;
       const edge = `${feed_id}/uploads`;
       const res = file_path
         ? await uploadFeedFile(edge, file_path, fields.update_only)
@@ -347,6 +386,7 @@ update_only true creates and updates items. update_only false replaces the feed:
           });
       return { feed_id, upload_id: res.id };
     }),
+    OVERWRITE,
   );
 
   readTool(
@@ -354,12 +394,9 @@ update_only true creates and updates items. update_only false replaces the feed:
     "get_feed_upload_status",
     "Item counts and sample errors of a feed upload. Pass upload_id, or feed_id for its latest upload. No end_time means it is still running.",
     { upload_id: z.string().optional(), feed_id: z.string().optional() },
-    run(async ({ upload_id, feed_id }) => {
-      if (Boolean(upload_id) === Boolean(feed_id)) {
-        throw new MetaApiError({
-          message: "Provide exactly one of upload_id / feed_id.",
-        });
-      }
+    run(async (args) => {
+      assertExactlyOne(args, "upload_id", "feed_id");
+      const { upload_id, feed_id } = args;
       const params = { fields: UPLOAD_FIELDS };
       let upload: Record<string, unknown> | undefined;
       if (upload_id) {
@@ -383,31 +420,21 @@ update_only true creates and updates items. update_only false replaces the feed:
     }),
   );
 
-  writeTool(
-    server,
-    "delete_product_set",
-    "⚠️ WRITE OPERATION — Delete a product set. The products stay in the catalog.",
-    { product_set_id: z.string() },
-    run(async ({ product_set_id }) => {
-      const res = await graphFetch<{ success?: boolean }>(product_set_id, {
-        method: "DELETE",
-      });
-      return { product_set_id, deleted: res.success ?? true };
-    }),
-  );
+  registerDeleteTool(server, {
+    name: "delete_product_set",
+    description:
+      "⚠️ WRITE OPERATION — Delete a product set. The products stay in the catalog.",
+    inputSchema: { product_set_id: z.string() },
+    idField: "product_set_id",
+  });
 
-  writeTool(
-    server,
-    "delete_catalog",
-    "⚠️ WRITE OPERATION — Delete a product catalog. Irreversible. Removes ALL products, product sets, and references in catalog ads.",
-    { catalog_id: z.string() },
-    run(async ({ catalog_id }) => {
-      const res = await graphFetch<{ success?: boolean }>(catalog_id, {
-        method: "DELETE",
-      });
-      return { catalog_id, deleted: res.success ?? true };
-    }),
-  );
+  registerDeleteTool(server, {
+    name: "delete_catalog",
+    description:
+      "⚠️ WRITE OPERATION — Delete a product catalog. Irreversible. Removes ALL products, product sets, and references in catalog ads.",
+    inputSchema: { catalog_id: z.string() },
+    idField: "catalog_id",
+  });
 
   writeTool(
     server,
@@ -418,44 +445,8 @@ Text fields take tokens such as {{product.name}}, {{product.price}}, {{product.b
 
 The ad set needs promoted_object { product_set_id, custom_event_type: 'PURCHASE' }.`,
     {
-      account_id: z.string(),
-      name: z.string().min(1).describe("Internal creative name."),
-      page_id: z.string(),
-      instagram_user_id: z.string().optional(),
-      product_set_id: z.string(),
-      link: z
-        .string()
-        .url()
-        .describe(
-          "Your shop's URL, for the end card. No tokens; products use their catalog link.",
-        ),
-      message: z.string().describe("Primary text."),
-      headline_name: z.string().default("{{product.name}}"),
-      description: z.string().optional(),
-      call_to_action_type: z
-        .string()
-        .default("SHOP_NOW")
-        .describe("SHOP_NOW, LEARN_MORE, BUY_NOW, GET_OFFER, BOOK_TRAVEL, SIGN_UP..."),
-      template_url_spec: JSON_OBJECT.optional().describe(
-        "Per-product URLs: { web: { url: 'https://t.example/?id={{product.retailer_id | urlencode}}' } }. Also ios / android deep links.",
-      ),
-      force_single_link: z
-        .boolean()
-        .optional()
-        .describe("Single image instead of carousel."),
-      show_multiple_images: z
-        .boolean()
-        .optional()
-        .describe("Needs force_single_link true and multi_share_end_card false."),
-      multi_share_end_card: z.boolean().optional().describe("Carousel end card."),
-      child_attachments: z
-        .array(JSON_OBJECT)
-        .optional()
-        .describe("Static cards to mix with products."),
-      asset_feed_spec: JSON_OBJECT.optional().describe(
-        "Let Meta choose the format: { optimization_type: 'FORMAT_AUTOMATION', ad_formats: ['CAROUSEL', 'COLLECTION'] }.",
-      ),
-      url_tags: z.string().optional().describe("E.g. 'utm_source=meta'."),
+      account_id: ACCOUNT_ID,
+      ...DPA_FIELDS,
       ...ADVANTAGE_FIELDS,
       validate_only: VALIDATE_ONLY,
       idempotency_key: IDEMPOTENCY_KEY,
@@ -473,27 +464,10 @@ The ad set needs promoted_object { product_set_id, custom_event_type: 'PURCHASE'
   );
 }
 
-interface DpaCreativeInput {
-  name: string;
-  page_id: string;
-  instagram_user_id?: string;
-  product_set_id: string;
-  link: string;
-  message: string;
-  headline_name: string;
-  description?: string;
-  call_to_action_type: string;
-  template_url_spec?: Record<string, unknown>;
-  force_single_link?: boolean;
-  show_multiple_images?: boolean;
-  multi_share_end_card?: boolean;
-  child_attachments?: Array<Record<string, unknown>>;
-  asset_feed_spec?: Record<string, unknown>;
-  url_tags?: string;
-}
-
 /** Exported for tests. */
-export function dpaCreativeBody(input: DpaCreativeInput): Record<string, unknown> {
+export function dpaCreativeBody(
+  input: z.infer<z.ZodObject<typeof DPA_FIELDS>>,
+): Record<string, unknown> {
   if (/\{\{|%7B%7B/i.test(input.link)) {
     throw new MetaApiError({
       message:
@@ -521,7 +495,7 @@ export function dpaCreativeBody(input: DpaCreativeInput): Record<string, unknown
     }),
     template_url_spec: input.template_url_spec,
     asset_feed_spec: input.asset_feed_spec,
-    url_tags: input.url_tags?.replace(/^\?/, ""),
+    url_tags: input.url_tags,
   });
 }
 
@@ -536,7 +510,7 @@ async function uploadFeedFile(
     });
   }
   await localFileSize(filePath, MAX_FEED_FILE_BYTES);
-  const file = new Blob([new Uint8Array(await readFile(filePath))]);
+  const file = new Blob([await readFile(filePath)]);
   return graphFetch<{ id?: string }>(edge, {
     method: "POST",
     form: () => {
@@ -564,7 +538,7 @@ export function prepareItemsBatch(input: {
   requests: Array<{ method: string; data: Record<string, unknown> }>;
   allow_upsert?: boolean;
   item_type?: string;
-}): { body: Record<string, unknown>; bodySize: number } {
+}): Record<string, unknown> {
   const { requests, allow_upsert = true, item_type = "PRODUCT_ITEM" } = input;
   if (requests.length === 0) {
     throw new Error("requests cannot be empty");
@@ -593,7 +567,7 @@ export function prepareItemsBatch(input: {
       `Body is ${(bodySize / MB).toFixed(1)} MB, exceeds the ${MAX_BATCH_BYTES / MB} MB cap`,
     );
   }
-  return { body, bodySize };
+  return body;
 }
 
 /** Keep only the items with problems, and a bounded number of them. Exported for tests. */

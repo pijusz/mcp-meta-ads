@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { callTool, json, mockGraph } from "./_harness";
+import { describe, expect, test } from "bun:test";
+import { callTool, isolateGraph, json, mockGraph } from "./_harness";
 
-const realFetch = globalThis.fetch;
-afterEach(() => {
-  globalThis.fetch = realFetch;
-});
+isolateGraph();
 
 const campaign = { account_id: "1", name: "c", objective: "OUTCOME_SALES" };
 const adset = {
@@ -35,6 +32,39 @@ describe("create_campaign", () => {
     expect(sent[0]!.body.execution_options).toEqual(["validate_only"]);
     expect(sent[0]!.body).not.toHaveProperty("validate_only");
     expect(sent[0]!.headers).not.toHaveProperty("X-Client-Idempotent-Key");
+  });
+});
+
+describe("campaign fields Meta removed or made read-only", () => {
+  const extra = {
+    smart_promotion_type: "AUTOMATED_SHOPPING_ADS",
+    advantage_state: "ON",
+    advantage_state_info: {},
+    is_sac_cfca_terms_certified: true,
+    is_eligible_for_sac_campaigns: false,
+  };
+
+  test("are stripped, keeping the rest of extra", async () => {
+    const created = await callTool(
+      "create_campaign",
+      { ...campaign, extra: { ...extra, topline_id: "7" } },
+      () => ({ id: "9" }),
+    );
+    expect(created.sent[0]!.body).toEqual({
+      name: "c",
+      objective: "OUTCOME_SALES",
+      status: "PAUSED",
+      special_ad_categories: ["NONE"],
+      buying_type: "AUCTION",
+      is_adset_budget_sharing_enabled: false,
+      topline_id: "7",
+    });
+  });
+
+  test("don't count as an update", async () => {
+    const out = await callTool("update_campaign", { campaign_id: "1", extra });
+    expect(out.isError).toBe(true);
+    expect(out.sent).toHaveLength(0);
   });
 });
 
@@ -76,6 +106,20 @@ describe("create_adset", () => {
     }
   });
 
+  test("advantage_audience overrides the flag and keeps other automation", async () => {
+    const individual_setting = { age: 1 };
+    const { sent } = await callTool("create_adset", {
+      ...adset,
+      targeting: {
+        targeting_automation: { advantage_audience: 1, individual_setting },
+      },
+      advantage_audience: 0,
+    });
+    expect(sent[0]!.body.targeting).toEqual({
+      targeting_automation: { advantage_audience: 0, individual_setting },
+    });
+  });
+
   test("scales a ROAS floor for Meta", async () => {
     const sent = mockGraph(() => json({ id: "9" }));
     await callTool("create_adset", {
@@ -90,6 +134,7 @@ describe("create_adset", () => {
 
   test.each([
     [{ bid_strategy: "COST_CAP" }, "bid_amount"],
+    [{ bid_strategy: "LOWEST_COST_WITH_MIN_ROAS" }, "roas_average_floor"],
     [{ promoted_object: { pixel_id: "5" } }, "custom_event_type"],
     [{ promoted_object: { custom_event_str: "X" } }, "OTHER"],
   ])("rejects %j before calling Meta", async (bad, message) => {
@@ -98,6 +143,23 @@ describe("create_adset", () => {
     expect(out.isError).toBe(true);
     expect(out.text).toContain(message as string);
     expect(sent).toHaveLength(0);
+  });
+});
+
+describe("update_adset", () => {
+  test("accepts a bid strategy alone, since the ad set may already have an amount", async () => {
+    const out = await callTool("update_adset", {
+      adset_id: "1",
+      bid_strategy: "COST_CAP",
+    });
+    expect(out.sent[0]!.body).toEqual({ bid_strategy: "COST_CAP" });
+  });
+
+  test("advantage_audience alone would wipe the targeting, so it's refused", async () => {
+    const args = { adset_id: "1", name: "x", advantage_audience: 1 };
+    const out = await callTool("update_adset", args);
+    expect(out.data.error.message).toContain("needs `targeting` too");
+    expect(out.sent).toHaveLength(0);
   });
 });
 

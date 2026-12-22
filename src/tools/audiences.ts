@@ -7,8 +7,10 @@ import { type Cell, type PreparedRows, prepareRows } from "@/services/pii";
 import { localFileSize } from "@/services/upload";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
-import { writeTool } from "@/utils/register-tool";
-import { assertHasFields, run, stripUndefined } from "@/utils/tool-response";
+import { registerDeleteTool, updateObject } from "@/utils/mutations";
+import { WRITE, writeTool } from "@/utils/register-tool";
+import { ACCOUNT_ID, EXTRA, JSON_OBJECT } from "@/utils/schemas";
+import { run, stripUndefined } from "@/utils/tool-response";
 
 /**
  * Custom audience mutation tools.
@@ -101,20 +103,7 @@ const USER_INPUT = {
   estimated_num_total: z.number().int().min(0).optional(),
 };
 
-interface UserInput {
-  emails?: string[];
-  phones?: string[];
-  external_ids?: string[];
-  madids?: string[];
-  schema?: readonly string[];
-  data?: Cell[][];
-  app_ids?: string[];
-  page_ids?: string[];
-  session_id?: number;
-  batch_seq?: number;
-  last_batch_flag?: boolean;
-  estimated_num_total?: number;
-}
+type UserInput = Omit<z.infer<z.ZodObject<typeof USER_INPUT>>, "audience_id">;
 
 interface UserBatchResponse {
   num_received?: number;
@@ -122,10 +111,39 @@ interface UserBatchResponse {
   invalid_entry_samples?: unknown;
 }
 
-const RULE = z.union([
-  z.record(z.string(), z.unknown()),
-  z.array(z.record(z.string(), z.unknown())),
-]);
+const RULE = z.union([JSON_OBJECT, z.array(JSON_OBJECT)]);
+
+const AUDIENCE_INPUT = {
+  account_id: ACCOUNT_ID,
+  name: z.string().min(1),
+  description: z.string().optional(),
+  subtype: SUBTYPE.optional().describe(
+    "Normally omit. CUSTOM = customer list, ENGAGEMENT = video viewers.",
+  ),
+  customer_file_source: CUSTOMER_FILE_SOURCE.optional().describe(
+    "Where a customer list's data came from. Defaults to USER_PROVIDED_ONLY.",
+  ),
+  is_value_based: z
+    .boolean()
+    .optional()
+    .describe("Customer list with a LOOKALIKE_VALUE column, for value-based lookalikes."),
+  retention_days: z
+    .number()
+    .int()
+    .min(1)
+    .max(365)
+    .optional()
+    .describe(
+      "Customer lists: max 180, omit to keep people indefinitely. Rules: use retention_seconds instead.",
+    ),
+  rule: RULE.optional(),
+  audience_labels: AUDIENCE_LABELS,
+  prefill: z
+    .boolean()
+    .optional()
+    .describe("Include activity from before creation (rule audiences)."),
+  extra: EXTRA,
+};
 
 export function registerAudienceTools(server: McpServer): void {
   writeTool(
@@ -141,42 +159,7 @@ Video viewers use an array: [{"object_id":"<VIDEO_ID>","event_name":"video_watch
 Max retention: page / ig_business / canvas 730 days, leads 90, others 365 (Meta's docs also say 180 for websites, so a long pixel window may be refused).
 
 For lookalikes use create_lookalike.`,
-    {
-      account_id: z.string(),
-      name: z.string().min(1),
-      description: z.string().optional(),
-      subtype: SUBTYPE.optional().describe(
-        "Normally omit. CUSTOM = customer list, ENGAGEMENT = video viewers.",
-      ),
-      customer_file_source: CUSTOMER_FILE_SOURCE.optional().describe(
-        "Where a customer list's data came from. Defaults to USER_PROVIDED_ONLY.",
-      ),
-      is_value_based: z
-        .boolean()
-        .optional()
-        .describe(
-          "Customer list with a LOOKALIKE_VALUE column, for value-based lookalikes.",
-        ),
-      retention_days: z
-        .number()
-        .int()
-        .min(1)
-        .max(365)
-        .optional()
-        .describe(
-          "Customer lists: max 180, omit to keep people indefinitely. Rules: use retention_seconds instead.",
-        ),
-      rule: RULE.optional(),
-      audience_labels: AUDIENCE_LABELS,
-      prefill: z
-        .boolean()
-        .optional()
-        .describe("Include activity from before creation (rule audiences)."),
-      extra: z
-        .record(z.string(), z.unknown())
-        .optional()
-        .describe("Other Graph API fields, merged last."),
-    },
+    AUDIENCE_INPUT,
     run(async ({ account_id, ...args }) => {
       const body = buildAudienceBody(args);
       const res = await graphFetch<{ id: string }>(
@@ -217,6 +200,7 @@ Larger uploads: same session_id on every call, batch_seq 1, 2, 3..., last_batch_
 Rows reported in \`skipped\` are no longer in the audience. Batch 1 starts the replacement, so never resend it mid-session. Don't add or remove users until operation_status is normal again. Not for audiences of 100M+ people.`,
     USER_INPUT,
     run((args) => sendUsers(args.audience_id, "usersreplace", "POST", args)),
+    WRITE,
   );
 
   writeTool(
@@ -235,9 +219,10 @@ mode 'replace' removes EVERYONE not in the file. The first line must be a header
         .describe("For other header names: { 'Customer Email': 'EMAIL' }."),
     },
     run(async ({ audience_id, file_path, mode, columns }) => {
-      await localFileSize(file_path, MAX_FILE_BYTES);
-      const file = readPeople(await readFile(file_path, "utf8"), columns);
-      const prepared = prepareRows(file.schema, file.rows);
+      const { schema, ignored, rowsInFile, prepared } = await preparePeopleFile(
+        file_path,
+        columns,
+      );
       const total = prepared.data.length;
       const skipped = summarizeSkipped(prepared);
       if (total === 0) {
@@ -253,22 +238,14 @@ mode 'replace' removes EVERYONE not in the file. The first line must be a header
       for (let start = 0; start < total; start += MAX_ROWS) {
         const batch_seq = start / MAX_ROWS + 1;
         try {
-          const res = await graphFetch<UserBatchResponse>(`${audience_id}/${edge}`, {
-            method: "POST",
-            body: {
-              payload: {
-                schema: file.schema,
-                data: prepared.data.slice(start, start + MAX_ROWS),
-              },
-              session: {
-                session_id,
-                batch_seq,
-                last_batch_flag: start + MAX_ROWS >= total,
-                estimated_num_total: total,
-              },
+          const res = await postUserBatch(audience_id, edge, "POST", {
+            payload: { schema, data: prepared.data.slice(start, start + MAX_ROWS) },
+            session: {
+              session_id,
+              batch_seq,
+              last_batch_flag: start + MAX_ROWS >= total,
+              estimated_num_total: total,
             },
-            // A second batch 1 would restart the replacement.
-            ...(mode === "replace" && { retries: 0 }),
           });
           received += res.num_received ?? 0;
           invalid += res.num_invalid_entries ?? 0;
@@ -282,15 +259,16 @@ mode 'replace' removes EVERYONE not in the file. The first line must be a header
       return stripUndefined({
         audience_id,
         mode,
-        columns_used: file.schema,
-        columns_ignored: file.ignored.length > 0 ? file.ignored : undefined,
-        rows_in_file: file.rows.length,
+        columns_used: schema,
+        columns_ignored: ignored.length > 0 ? ignored : undefined,
+        rows_in_file: rowsInFile,
         rows_sent: total,
         num_received: received,
         num_invalid_entries: invalid,
         skipped,
       });
     }),
+    WRITE,
   );
 
   writeTool(
@@ -310,7 +288,7 @@ mode 'replace' removes EVERYONE not in the file. The first line must be a header
         .describe("Customer lists: max 180."),
       rule: RULE.optional().describe("Replaces the whole rule."),
       audience_labels: AUDIENCE_LABELS,
-      extra: z.record(z.string(), z.unknown()).optional(),
+      extra: EXTRA,
     },
     run(async ({ audience_id, extra, rule, ...rest }) => {
       if (rule) checkRule(rule);
@@ -319,28 +297,17 @@ mode 'replace' removes EVERYONE not in the file. The first line must be a header
         rule: rule && JSON.stringify(rule),
         ...(extra ?? {}),
       });
-      assertHasFields(body);
-      const res = await graphFetch<{ success?: boolean }>(audience_id, {
-        method: "POST",
-        body,
-        repeatable: true,
-      });
-      return { audience_id, success: res.success ?? true };
+      return { audience_id, ...(await updateObject(audience_id, body)) };
     }),
   );
 
-  writeTool(
-    server,
-    "delete_audience",
-    "⚠️ WRITE OPERATION — Delete a custom audience. Audiences in active use by ad sets must be removed from those ad sets first.",
-    { audience_id: z.string() },
-    run(async ({ audience_id }) => {
-      const res = await graphFetch<{ success?: boolean }>(audience_id, {
-        method: "DELETE",
-      });
-      return { audience_id, deleted: res.success ?? true };
-    }),
-  );
+  registerDeleteTool(server, {
+    name: "delete_audience",
+    description:
+      "⚠️ WRITE OPERATION — Delete a custom audience. Audiences in active use by ad sets must be removed from those ad sets first.",
+    inputSchema: { audience_id: z.string() },
+    idField: "audience_id",
+  });
 
   writeTool(
     server,
@@ -349,7 +316,7 @@ mode 'replace' removes EVERYONE not in the file. The first line must be a header
 
 Lookalikes have no country: set geo_locations on every ad set that uses one.`,
     {
-      account_id: z.string(),
+      account_id: ACCOUNT_ID,
       name: z.string().min(1),
       origin_audience_id: z.string().describe("Source custom audience ID."),
       ratio: z
@@ -459,21 +426,23 @@ export function readPeople(text: string, columns: Record<string, string> = {}) {
   };
 }
 
+/** Returns no raw rows, so personal data is out of scope before the first request. */
+async function preparePeopleFile(path: string, columns?: Record<string, string>) {
+  await localFileSize(path, MAX_FILE_BYTES);
+  const { schema, rows, ignored } = readPeople(await readFile(path, "utf8"), columns);
+  return {
+    schema,
+    ignored,
+    rowsInFile: rows.length,
+    prepared: prepareRows(schema, rows),
+  };
+}
+
 type Rule = z.infer<typeof RULE>;
+type AudienceInput = Omit<z.infer<z.ZodObject<typeof AUDIENCE_INPUT>>, "account_id">;
 
 /** Exported for testing. */
-export function buildAudienceBody(args: {
-  name: string;
-  description?: string;
-  subtype?: z.infer<typeof SUBTYPE>;
-  customer_file_source?: z.infer<typeof CUSTOMER_FILE_SOURCE>;
-  is_value_based?: boolean;
-  retention_days?: number;
-  rule?: Rule;
-  audience_labels?: string[];
-  prefill?: boolean;
-  extra?: Record<string, unknown>;
-}): Record<string, unknown> {
+export function buildAudienceBody(args: AudienceInput): Record<string, unknown> {
   const { rule, extra, ...rest } = args;
   const isVideo = Array.isArray(rule);
   const subtype = isVideo ? "ENGAGEMENT" : rule ? undefined : "CUSTOM";
@@ -565,19 +534,30 @@ function checkRule(rule: Rule): void {
   if (count > 10) fail(`A rule can have at most 10 entries, got ${count}.`);
 }
 
-async function sendUsers(
+type UserEdge = "users" | "usersreplace";
+
+function postUserBatch(
   audienceId: string,
-  edge: "users" | "usersreplace",
+  edge: UserEdge,
   method: "POST" | "DELETE",
-  args: UserInput,
-) {
-  const { body, prepared } = buildUserUpload(args, method === "DELETE");
-  const res = await graphFetch<UserBatchResponse>(`${audienceId}/${edge}`, {
+  body: Record<string, unknown>,
+): Promise<UserBatchResponse> {
+  return graphFetch<UserBatchResponse>(`${audienceId}/${edge}`, {
     method,
     body,
     // A second batch 1 would restart the replacement.
     ...(edge === "usersreplace" && { retries: 0 }),
   });
+}
+
+async function sendUsers(
+  audienceId: string,
+  edge: UserEdge,
+  method: "POST" | "DELETE",
+  args: UserInput,
+) {
+  const { body, prepared } = buildUserUpload(args, method === "DELETE");
+  const res = await postUserBatch(audienceId, edge, method, body);
   return stripUndefined({
     audience_id: audienceId,
     session_id: body.session.session_id,
@@ -665,7 +645,7 @@ function summarizeSkipped({ skippedRows, problems }: PreparedRows) {
 }
 
 /** Random 53-bit ID: a timestamp can collide between parallel uploads. */
-export function newSessionId(): number {
+function newSessionId(): number {
   const [high, low] = crypto.getRandomValues(new Uint32Array(2));
   return (high % 2 ** 21) * 2 ** 32 + low || 1;
 }
@@ -677,7 +657,7 @@ export function newSessionId(): number {
  * Combining modes is rejected: zipping arrays would have to guess whether
  * arr[i] entries are the same person.
  */
-export function normalizeUserInputs(
+function normalizeUserInputs(
   args: Pick<
     UserInput,
     "emails" | "phones" | "external_ids" | "madids" | "schema" | "data"

@@ -201,7 +201,7 @@ Source: [Marketing API v27.0 changelog](https://developers.facebook.com/document
 - **`lookalike_spec.country` / `location_spec` are rejected** †. `create_lookalike` has no `country`.
 - **`POST /{catalog}/batch` removed.** We use `/items_batch`.
 - **`meta_moment_maker_spec`** errors on ad set writes. Not used.
-- **`phone_otp_verification_type`** on lead forms: pass it in `create_lead_form` `extra_params`.
+- **`phone_otp_verification_type`** on lead forms: pass it in `create_lead_form` `extra`.
 - **Graph protocol:** new apps can't use `ids`, `date_format` or `method` override; v28 removes them for everyone. Not used.
 
 #### v23.0 (May 29, 2025) — original baseline

@@ -1,9 +1,16 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { getPageAccessToken, graphFetch, graphPaginate } from "@/services/meta-graph-api";
+import {
+  getPageAccessToken,
+  graphFetch,
+  graphPaginate,
+  optionalPageToken,
+} from "@/services/meta-graph-api";
 import { MetaApiError } from "@/utils/errors";
+import { updateObject } from "@/utils/mutations";
 import { readTool, writeTool } from "@/utils/register-tool";
-import { fail, ok, stripUndefined } from "@/utils/tool-response";
+import { AFTER, assertExactlyOne, EXTRA, NUMERIC_ID } from "@/utils/schemas";
+import { run, stripUndefined } from "@/utils/tool-response";
 
 /**
  * Instant forms (lead ads) and the leads they collect.
@@ -74,13 +81,12 @@ const FORM_FIELDS = `${FORM_LIST_FIELDS},page_id,questions,privacy_policy_url,le
 const LEAD_FIELDS =
   "id,created_time,ad_id,adset_id,campaign_id,form_id,is_organic,platform,field_data,custom_disclaimer_responses";
 
-const ID = z.string().regex(/^\d+$/, "Expected a numeric ID");
-const PAGE_ID = ID.describe("Facebook Page that owns the form.");
-const OPTIONAL_PAGE_ID = ID.optional().describe(
+const PAGE_ID = NUMERIC_ID.describe("Facebook Page that owns the form.");
+const OPTIONAL_PAGE_ID = NUMERIC_ID.optional().describe(
   "Page that owns the form; pass it to use that Page's token.",
 );
 
-export interface LeadFormInput {
+interface LeadFormInput {
   questions: Array<{ type: string; label?: string }>;
   locale?: string;
   thank_you_page?: {
@@ -90,8 +96,8 @@ export interface LeadFormInput {
   };
 }
 
-/** Mistakes that are clear before calling Meta. Exported for unit testing. */
-export function leadFormProblems(input: LeadFormInput): string[] {
+/** Mistakes that are clear before calling Meta. */
+function leadFormProblems(input: LeadFormInput): string[] {
   const out: string[] = [];
   input.questions.forEach((q, i) => {
     if (!QUESTION_TYPES.has(q.type)) {
@@ -117,7 +123,7 @@ export function leadFormProblems(input: LeadFormInput): string[] {
 }
 
 /** Unix seconds from an ISO date or a numeric string. */
-export function toUnixSeconds(value: string): number {
+function toUnixSeconds(value: string): number {
   const seconds = /^\d+$/.test(value) ? Number(value) : Date.parse(value) / 1000;
   if (!Number.isFinite(seconds)) {
     throw new MetaApiError({
@@ -135,41 +141,29 @@ export function registerLeadTools(server: McpServer): void {
     {
       page_id: PAGE_ID,
       limit: z.number().int().min(1).max(100).default(25),
-      after: z.string().optional().describe("next_cursor from the previous page."),
+      after: AFTER,
     },
-    async ({ page_id, limit, after }) => {
-      try {
-        const accessToken = await getPageAccessToken(page_id);
-        return ok(
-          await graphPaginate(`${page_id}/leadgen_forms`, {
-            params: { fields: FORM_LIST_FIELDS, limit, after },
-            accessToken,
-          }),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ page_id, limit, after }) => {
+      const accessToken = await getPageAccessToken(page_id);
+      return graphPaginate(`${page_id}/leadgen_forms`, {
+        params: { fields: FORM_LIST_FIELDS, limit, after },
+        accessToken,
+      });
+    }),
   );
 
   readTool(
     server,
     "get_lead_form",
     "Get one lead form with its questions, privacy policy, intro and thank-you page.",
-    { form_id: ID, page_id: OPTIONAL_PAGE_ID },
-    async ({ form_id, page_id }) => {
-      try {
-        const accessToken = page_id ? await getPageAccessToken(page_id) : undefined;
-        return ok(
-          await graphFetch<unknown>(form_id, {
-            params: { fields: FORM_FIELDS },
-            accessToken,
-          }),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    { form_id: NUMERIC_ID, page_id: OPTIONAL_PAGE_ID },
+    run(async ({ form_id, page_id }) => {
+      const accessToken = await optionalPageToken(page_id);
+      return graphFetch<unknown>(form_id, {
+        params: { fields: FORM_FIELDS },
+        accessToken,
+      });
+    }),
   );
 
   writeTool(
@@ -252,30 +246,23 @@ Use the returned id in an ad creative as call_to_action.value.lead_gen_form_id.`
         .record(z.string(), z.string())
         .optional()
         .describe("Hidden values added to each lead, e.g. {utm_source: 'meta'}."),
-      extra_params: z
-        .record(z.string(), z.unknown())
-        .optional()
-        .describe(
-          "Other leadgen_forms fields, passed as is, e.g. custom_disclaimer, phone_otp_verification_type.",
-        ),
+      extra: EXTRA.describe(
+        "Any other leadgen_forms field, merged into the request body, e.g. custom_disclaimer, phone_otp_verification_type.",
+      ),
     },
-    async ({ page_id, extra_params, ...form }) => {
-      try {
-        const problems = leadFormProblems(form);
-        if (problems.length > 0) {
-          throw new MetaApiError({ message: `Invalid lead form: ${problems.join(" ")}` });
-        }
-        const accessToken = await getPageAccessToken(page_id);
-        const res = await graphFetch<{ id: string }>(`${page_id}/leadgen_forms`, {
-          method: "POST",
-          body: { ...extra_params, ...stripUndefined(form) },
-          accessToken,
-        });
-        return ok({ form_id: res.id, name: form.name });
-      } catch (err) {
-        return fail(err);
+    run(async ({ page_id, extra, ...form }) => {
+      const problems = leadFormProblems(form);
+      if (problems.length > 0) {
+        throw new MetaApiError({ message: `Invalid lead form: ${problems.join(" ")}` });
       }
-    },
+      const accessToken = await getPageAccessToken(page_id);
+      const res = await graphFetch<{ id: string }>(`${page_id}/leadgen_forms`, {
+        method: "POST",
+        body: { ...stripUndefined(form), ...extra },
+        accessToken,
+      });
+      return { form_id: res.id, name: form.name };
+    }),
   );
 
   writeTool(
@@ -283,24 +270,18 @@ Use the returned id in an ad creative as call_to_action.value.lead_gen_form_id.`
     "update_lead_form_status",
     "⚠️ WRITE OPERATION — Change a lead form's status. ARCHIVED and DELETED stop it from being used in new ads; export leads before deleting.",
     {
-      form_id: ID,
+      form_id: NUMERIC_ID,
       page_id: PAGE_ID,
       status: z.enum(["ACTIVE", "ARCHIVED", "DELETED", "DRAFT"]),
     },
-    async ({ form_id, page_id, status }) => {
-      try {
-        const accessToken = await getPageAccessToken(page_id);
-        const res = await graphFetch<{ success?: boolean }>(form_id, {
-          method: "POST",
-          body: { status },
-          accessToken,
-          repeatable: true,
-        });
-        return ok({ form_id, status, success: res.success ?? true });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ form_id, page_id, status }) => {
+      const accessToken = await getPageAccessToken(page_id);
+      return {
+        form_id,
+        status,
+        ...(await updateObject(form_id, { status }, { accessToken })),
+      };
+    }),
   );
 
   readTool(
@@ -308,8 +289,8 @@ Use the returned id in an ad creative as call_to_action.value.lead_gen_form_id.`
     "get_leads",
     "Read submitted leads for one form or one ad. Contains personal data. Needs the leads_retrieval permission.",
     {
-      form_id: ID.optional(),
-      ad_id: ID.optional(),
+      form_id: NUMERIC_ID.optional(),
+      ad_id: NUMERIC_ID.optional(),
       page_id: OPTIONAL_PAGE_ID,
       since: z
         .string()
@@ -317,35 +298,27 @@ Use the returned id in an ad creative as call_to_action.value.lead_gen_form_id.`
         .describe("Submitted at or after: ISO 8601 with time zone, or Unix seconds."),
       until: z.string().optional().describe("Submitted before. Same formats."),
       limit: z.number().int().min(1).max(500).default(50),
-      after: z.string().optional().describe("next_cursor from the previous page."),
+      after: AFTER,
     },
-    async ({ form_id, ad_id, page_id, since, until, limit, after }) => {
-      try {
-        if (!form_id === !ad_id) {
-          throw new MetaApiError({ message: "Pass exactly one of form_id or ad_id." });
-        }
-        const filtering = [
-          ...(since
-            ? [{ operator: "GREATER_THAN_OR_EQUAL", value: toUnixSeconds(since) }]
-            : []),
-          ...(until ? [{ operator: "LESS_THAN", value: toUnixSeconds(until) }] : []),
-        ].map((f) => ({ field: "time_created", ...f }));
-        const accessToken = page_id ? await getPageAccessToken(page_id) : undefined;
-        return ok(
-          await graphPaginate(`${form_id ?? ad_id}/leads`, {
-            params: {
-              fields: LEAD_FIELDS,
-              limit,
-              after,
-              filtering: filtering.length > 0 ? JSON.stringify(filtering) : undefined,
-            },
-            accessToken,
-          }),
-        );
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ form_id, ad_id, page_id, since, until, limit, after }) => {
+      assertExactlyOne({ form_id, ad_id }, "form_id", "ad_id");
+      const filtering = [
+        ...(since
+          ? [{ operator: "GREATER_THAN_OR_EQUAL", value: toUnixSeconds(since) }]
+          : []),
+        ...(until ? [{ operator: "LESS_THAN", value: toUnixSeconds(until) }] : []),
+      ].map((f) => ({ field: "time_created", ...f }));
+      const accessToken = await optionalPageToken(page_id);
+      return graphPaginate(`${form_id ?? ad_id}/leads`, {
+        params: {
+          fields: LEAD_FIELDS,
+          limit,
+          after,
+          filtering: filtering.length > 0 ? filtering : undefined,
+        },
+        accessToken,
+      });
+    }),
   );
 
   writeTool(
@@ -353,7 +326,7 @@ Use the returned id in an ad creative as call_to_action.value.lead_gen_form_id.`
     "create_test_lead",
     "⚠️ WRITE OPERATION — Submit a test lead to a form, e.g. to check a CRM webhook. A form holds one test lead at a time: delete the old one first with raw_graph_delete (path = lead ID, plus page_id).",
     {
-      form_id: ID,
+      form_id: NUMERIC_ID,
       page_id: PAGE_ID,
       field_data: z
         .array(z.strictObject({ name: z.string(), values: z.array(z.string()) }))
@@ -363,18 +336,14 @@ Use the returned id in an ad creative as call_to_action.value.lead_gen_form_id.`
         .array(z.strictObject({ checkbox_key: z.string(), is_checked: z.boolean() }))
         .optional(),
     },
-    async ({ form_id, page_id, ...lead }) => {
-      try {
-        const accessToken = await getPageAccessToken(page_id);
-        const res = await graphFetch<{ id: string }>(`${form_id}/test_leads`, {
-          method: "POST",
-          body: stripUndefined(lead),
-          accessToken,
-        });
-        return ok({ lead_id: res.id, form_id });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+    run(async ({ form_id, page_id, ...lead }) => {
+      const accessToken = await getPageAccessToken(page_id);
+      const res = await graphFetch<{ id: string }>(`${form_id}/test_leads`, {
+        method: "POST",
+        body: stripUndefined(lead),
+        accessToken,
+      });
+      return { lead_id: res.id, form_id };
+    }),
   );
 }
