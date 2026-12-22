@@ -51,7 +51,7 @@ export function writeAnnotationsFor(name: string): ToolAnnotations {
     return REMOVE;
   if (
     /^(update|pause|resume|replace)_/.test(name) ||
-    /^(bulk_upsert_products|upload_product_feed)$/.test(name)
+    /^(bulk_upsert_products|upload_product_feed|upload_audience_file)$/.test(name)
   )
     return OVERWRITE;
   if (/^(create|duplicate|upload|add|send)_/.test(name)) return ADDITIVE;

@@ -358,6 +358,9 @@ These come from Meta's docs or SDK and are covered only by mocked tests. Check t
 - The response shape of feed uploads.
 - `build_targeting` interests sent as `{ id }` without a name.
 - `get_leads` without `page_id`.
+- `account_controls`: whether audience controls can be written back exactly as read, and `{}` when there are none.
+- `existing_customers` on the ad account: writable in Meta's SDK, not described in the docs.
+- `asset_customization_rules` for Reels positions, which Meta's guide doesn't list.
 
 ---
 

@@ -4,7 +4,7 @@ import { graphFetch, graphPaginate } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
 import { readTool, writeTool } from "@/utils/register-tool";
-import { fail, ok } from "@/utils/tool-response";
+import { fail, ok, run } from "@/utils/tool-response";
 
 /** Account-level state: health, DSA defaults, change log, recommendations. */
 
@@ -269,4 +269,89 @@ export function registerAccountTools(server: McpServer): void {
       }
     },
   );
+
+  readTool(
+    server,
+    "get_account_controls",
+    "Read account-wide limits that apply to every campaign: audience controls (age, locations) and excluded placements.",
+    { account_id: ACCOUNT_ID },
+    run(async ({ account_id }) => (await readControls(normalizeActId(account_id))) ?? {}),
+  );
+
+  writeTool(
+    server,
+    "update_account_placement_exclusions",
+    "⚠️ WRITE OPERATION — Set the placements excluded for the WHOLE ad account, in every campaign. Replaces the current list; [] allows all. Existing audience controls are read first and sent back unchanged.",
+    {
+      account_id: ACCOUNT_ID,
+      exclusions: z.array(
+        z.enum([
+          "AUDIENCE_NETWORK_CLASSIC",
+          "AUDIENCE_NETWORK_REWARDED_VIDEO",
+          "AUDIENCE_NETWORK_INSTREAM_VIDEO",
+          "FACEBOOK_MARKETPLACE",
+          "FACEBOOK_RIGHT_HAND_COLUMN",
+        ]),
+      ),
+    },
+    run(async ({ account_id, exclusions }) => {
+      const actId = normalizeActId(account_id);
+      const before = await readControls(actId);
+      const res = await graphFetch<{
+        success?: boolean;
+        error_code?: string | number;
+        error_message?: string;
+      }>(`${actId}/account_controls`, {
+        method: "POST",
+        body: {
+          // Meta requires this field, so leaving it out isn't an option.
+          audience_controls: before?.audience_controls ?? {},
+          placement_controls: { placement_exclusions: exclusions },
+        },
+        repeatable: true,
+      });
+      // This edge can report a failure inside a 200 response.
+      if (res.success === false || res.error_message) {
+        throw new MetaApiError({
+          message: res.error_message ?? "Meta didn't save the account controls.",
+          raw: res,
+        });
+      }
+      return {
+        account_id: actId,
+        exclusions,
+        previous: before?.placement_controls ?? null,
+        success: true,
+      };
+    }),
+  );
+
+  writeTool(
+    server,
+    "update_existing_customers",
+    "⚠️ WRITE OPERATION — Set which custom audiences count as the account's existing customers. Replaces the current list; read it first with raw_graph_get (fields=existing_customers).",
+    { account_id: ACCOUNT_ID, audience_ids: z.array(z.string()) },
+    run(async ({ account_id, audience_ids }) => {
+      const actId = normalizeActId(account_id);
+      const res = await graphFetch<{ success?: boolean }>(actId, {
+        method: "POST",
+        body: { existing_customers: audience_ids },
+        repeatable: true,
+      });
+      return { account_id: actId, audience_ids, success: res.success ?? true };
+    }),
+  );
+}
+
+interface AccountControls {
+  audience_controls?: Record<string, unknown>;
+  placement_controls?: Record<string, unknown>;
+}
+
+async function readControls(actId: string): Promise<AccountControls | undefined> {
+  const res = await graphFetch<{ data?: AccountControls[] }>(
+    `${actId}/account_controls`,
+    { params: { fields: "audience_controls,placement_controls,status" } },
+  );
+  return res.data?.[0];
 }

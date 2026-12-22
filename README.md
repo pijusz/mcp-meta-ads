@@ -145,7 +145,7 @@ This server is **resource-first** for reads and **tool-first** for mutations. Li
 | `meta-ads://act_<id>/adspixels/<pixel_id>` | Pixel details |
 | `meta-ads://act_<id>/insights?...` | TSV performance insights with auto-async fallback |
 
-## Tools (96)
+## Tools (104)
 
 Write tools start with `⚠️ WRITE OPERATION` so MCP clients show clear permission prompts. **There is no mutation gate**: with a working token, write tools are live. New campaigns, ad sets and ads start PAUSED, and new automated rules start DISABLED.
 
@@ -219,6 +219,7 @@ Write tools start with `⚠️ WRITE OPERATION` so MCP clients show clear permis
 | `add_users_to_audience` | Add people; raw PII is normalized and hashed locally |
 | `remove_users_from_audience` | Remove people; hashed the same way |
 | `replace_audience_users` | Replace the whole member list |
+| `upload_audience_file` | Upload a local CSV of people; hashed locally, never shown in the chat |
 | `update_audience` | Update audience settings |
 | `delete_audience` | Delete a custom audience |
 | `create_lookalike` | Create a lookalike audience |
@@ -283,7 +284,18 @@ Write tools start with `⚠️ WRITE OPERATION` so MCP clients show clear permis
 | `get_recommendations` | Meta's recommendations (read only) |
 | `get_minimum_budgets` | Minimum daily budgets by currency |
 | `get_dsa_recommendations` | Suggested EU payor and beneficiary |
+| `get_account_controls` | Account-wide audience and placement limits |
+| `update_account_placement_exclusions` | Exclude placements such as Audience Network for the whole account |
+| `update_existing_customers` | Set the audiences that count as existing customers |
 | `update_account_dsa_defaults` | Set the default EU payor and beneficiary |
+
+### Value Rules
+| Tool | Description |
+|------|-------------|
+| `list_value_rule_sets` | List rule sets |
+| `create_value_rule_set` | Bid more or less by age, gender, device, location or placement |
+| `update_value_rule_set` | Replace a set's rules |
+| `delete_value_rule_set` | Delete a set |
 
 ### Automated Rules
 | Tool | Description |

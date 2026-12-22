@@ -14,6 +14,7 @@ src/
 │   ├── meta-graph-api.ts     # graphFetch, graphPaginate, retries, rate limits, Page tokens
 │   ├── insights.ts           # Sync → async insights, paging, compact output
 │   ├── pii.ts                # Normalization + SHA256 per Meta's spec
+│   ├── csv.ts                # CSV parsing for audience files
 │   └── upload.ts             # Image download checks, chunked video upload
 ├── tools/
 │   ├── index.ts              # Registers all tools
@@ -22,7 +23,7 @@ src/
 │   ├── audiences.ts, targeting.ts
 │   ├── capi.ts, conversions.ts   # Events and pixel stats / custom conversions, dataset quality
 │   ├── leads.ts, catalogs.ts, engagement.ts
-│   ├── account.ts, business.ts, rules.ts
+│   ├── account.ts, business.ts, rules.ts, value-rules.ts
 │   └── insights.ts, raw.ts
 ├── resources/                # `meta-ads://...` reads; shared code in _helpers.ts
 └── utils/

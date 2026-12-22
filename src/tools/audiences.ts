@@ -1,7 +1,10 @@
+import { readFile } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { parseCsv } from "@/services/csv";
 import { graphFetch } from "@/services/meta-graph-api";
 import { type Cell, type PreparedRows, prepareRows } from "@/services/pii";
+import { localFileSize } from "@/services/upload";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
 import { writeTool } from "@/utils/register-tool";
@@ -48,7 +51,28 @@ const SCHEMA_FIELD = z.enum([
   "LOOKALIKE_VALUE",
 ]);
 
+const AUDIENCE_LABELS = z
+  .array(
+    z.enum([
+      "QUALIFIED_LEADS",
+      "DISQUALIFIED_LEADS",
+      "APP_USERS",
+      "TRIAL_USERS",
+      "ENGAGED_USERS",
+      "HIGH_VALUE_CUSTOMERS",
+      "LOW_VALUE_CUSTOMERS",
+      "AT_RISK",
+      "DISENGAGED",
+      "GENERAL_CUSTOMERS",
+    ]),
+  )
+  .optional()
+  .describe("What these people are to you, e.g. ['GENERAL_CUSTOMERS'].");
+
 const MAX_ROWS = 10_000;
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+/** Keeps one call inside the usual MCP client timeout. */
+const MAX_FILE_ROWS = 200_000;
 
 const USER_INPUT = {
   audience_id: z.string(),
@@ -143,6 +167,7 @@ For lookalikes use create_lookalike.`,
           "Customer lists: max 180, omit to keep people indefinitely. Rules: use retention_seconds instead.",
         ),
       rule: RULE.optional(),
+      audience_labels: AUDIENCE_LABELS,
       prefill: z
         .boolean()
         .optional()
@@ -196,6 +221,80 @@ Rows reported in \`skipped\` are no longer in the audience. Batch 1 starts the r
 
   writeTool(
     server,
+    "upload_audience_file",
+    `⚠️ WRITE OPERATION — Upload a local CSV of people to a customer-list audience, up to ${MAX_FILE_ROWS.toLocaleString("en-US")} rows. The file is read, normalized and hashed on this machine; the contents never appear in the chat.
+
+mode 'replace' removes EVERYONE not in the file. The first line must be a header: email, phone, first_name, last_name, city, state, zip, country, external_id and Meta's own names are recognized. Other columns are ignored and listed in the result.`,
+    {
+      audience_id: z.string(),
+      file_path: z.string().describe("Absolute local path of the CSV."),
+      mode: z.enum(["add", "replace"]).default("add"),
+      columns: z
+        .record(z.string(), SCHEMA_FIELD)
+        .optional()
+        .describe("For other header names: { 'Customer Email': 'EMAIL' }."),
+    },
+    run(async ({ audience_id, file_path, mode, columns }) => {
+      await localFileSize(file_path, MAX_FILE_BYTES);
+      const file = readPeople(await readFile(file_path, "utf8"), columns);
+      const prepared = prepareRows(file.schema, file.rows);
+      const total = prepared.data.length;
+      const skipped = summarizeSkipped(prepared);
+      if (total === 0) {
+        throw new MetaApiError({
+          message: `Nothing was sent: no row has a usable value. ${JSON.stringify(skipped)}`,
+        });
+      }
+
+      const session_id = newSessionId();
+      const edge = mode === "replace" ? "usersreplace" : "users";
+      let received = 0;
+      let invalid = 0;
+      for (let start = 0; start < total; start += MAX_ROWS) {
+        const batch_seq = start / MAX_ROWS + 1;
+        try {
+          const res = await graphFetch<UserBatchResponse>(`${audience_id}/${edge}`, {
+            method: "POST",
+            body: {
+              payload: {
+                schema: file.schema,
+                data: prepared.data.slice(start, start + MAX_ROWS),
+              },
+              session: {
+                session_id,
+                batch_seq,
+                last_batch_flag: start + MAX_ROWS >= total,
+                estimated_num_total: total,
+              },
+            },
+            // A second batch 1 would restart the replacement.
+            ...(mode === "replace" && { retries: 0 }),
+          });
+          received += res.num_received ?? 0;
+          invalid += res.num_invalid_entries ?? 0;
+        } catch (err) {
+          if (err instanceof MetaApiError) {
+            err.message = `Batch ${batch_seq} failed after ${start} of ${total} rows (session ${session_id}): ${err.message}`;
+          }
+          throw err;
+        }
+      }
+      return stripUndefined({
+        audience_id,
+        mode,
+        columns_used: file.schema,
+        columns_ignored: file.ignored.length > 0 ? file.ignored : undefined,
+        rows_in_file: file.rows.length,
+        rows_sent: total,
+        num_received: received,
+        num_invalid_entries: invalid,
+        skipped,
+      });
+    }),
+  );
+
+  writeTool(
+    server,
     "update_audience",
     "⚠️ WRITE OPERATION — Update an audience's name, description, retention or rule.",
     {
@@ -210,6 +309,7 @@ Rows reported in \`skipped\` are no longer in the audience. Batch 1 starts the r
         .optional()
         .describe("Customer lists: max 180."),
       rule: RULE.optional().describe("Replaces the whole rule."),
+      audience_labels: AUDIENCE_LABELS,
       extra: z.record(z.string(), z.unknown()).optional(),
     },
     run(async ({ audience_id, extra, rule, ...rest }) => {
@@ -300,6 +400,65 @@ Lookalikes have no country: set geo_locations on every ad set that uses one.`,
   );
 }
 
+const HEADERS: Record<string, z.infer<typeof SCHEMA_FIELD>> = {
+  email: "EMAIL",
+  emailaddress: "EMAIL",
+  phone: "PHONE",
+  phonenumber: "PHONE",
+  mobile: "PHONE",
+  firstname: "FN",
+  lastname: "LN",
+  city: "CT",
+  state: "ST",
+  zip: "ZIP",
+  zipcode: "ZIP",
+  postalcode: "ZIP",
+  country: "COUNTRY",
+  gender: "GEN",
+  externalid: "EXTERN_ID",
+  madid: "MADID",
+};
+
+/** Pick the known columns out of a CSV. Errors never quote cell values. Exported for tests. */
+export function readPeople(text: string, columns: Record<string, string> = {}) {
+  const problem = (message: string) => new MetaApiError({ message });
+  const [header = [], ...rows] = parseCsv(text);
+  if (rows.length > MAX_FILE_ROWS) {
+    throw problem(`Max ${MAX_FILE_ROWS} rows per file, got ${rows.length}. Split it.`);
+  }
+  // Without a header the first line is a person, so don't echo it.
+  if (header.some((h) => h.includes("@"))) {
+    throw problem("The first line must be a header such as 'email', not data.");
+  }
+  const names = header.map((h) => h.trim());
+  const missing = Object.keys(columns).filter((name) => !names.includes(name));
+  if (missing.length > 0) throw problem(`Not in the header: ${missing.join(", ")}.`);
+
+  const fields = names.map((name) => {
+    if (columns[name]) return columns[name];
+    const known = SCHEMA_FIELD.safeParse(name.toUpperCase());
+    return known.success
+      ? known.data
+      : HEADERS[name.toLowerCase().replace(/[^a-z0-9]/g, "")];
+  });
+  const used = fields.flatMap((field, i) => (field ? [i] : []));
+  const schema = used.map((i) => fields[i] as string);
+  if (schema.length === 0) {
+    throw problem("No known column in the header. Map one with `columns`.");
+  }
+  if (new Set(schema).size !== schema.length) {
+    throw problem("Two columns map to the same field; keep one of them in the file.");
+  }
+  if (schema.some((f) => f === "APPUID" || f === "PAGEUID")) {
+    throw problem("APPUID and PAGEUID need add_users_to_audience.");
+  }
+  return {
+    schema,
+    rows: rows.map((row) => used.map((i) => row[i] ?? "")),
+    ignored: names.filter((_, i) => !fields[i]),
+  };
+}
+
 type Rule = z.infer<typeof RULE>;
 
 /** Exported for testing. */
@@ -311,6 +470,7 @@ export function buildAudienceBody(args: {
   is_value_based?: boolean;
   retention_days?: number;
   rule?: Rule;
+  audience_labels?: string[];
   prefill?: boolean;
   extra?: Record<string, unknown>;
 }): Record<string, unknown> {

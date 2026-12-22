@@ -16,6 +16,7 @@ import { registerMediaTools } from "@/tools/media";
 import { registerRawTools } from "@/tools/raw";
 import { registerRuleTools } from "@/tools/rules";
 import { registerTargetingTools } from "@/tools/targeting";
+import { registerValueRuleTools } from "@/tools/value-rules";
 
 /**
  * Tool registration barrel.
@@ -40,4 +41,5 @@ export function registerAllTools(server: McpServer): void {
   registerBusinessTools(server);
   registerAccountTools(server);
   registerRuleTools(server);
+  registerValueRuleTools(server);
 }
