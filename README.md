@@ -18,7 +18,7 @@ This MCP uses a **Business Manager System User token**. No OAuth flow is require
 
 1. In [Business Manager](https://business.facebook.com/) → Business Settings → System Users → create a System User.
 2. Assign it the ad accounts you want to manage, with the right asset access.
-3. Add the permissions you need. Minimum useful scopes are usually `ads_read` and `ads_management`; Business Manager/catalog/page surfaces may also need `business_management`, `pages_read_engagement`, or `read_insights`.
+3. Add the permissions you need. `ads_read` and `ads_management` cover campaigns, audiences and insights. Add `business_management` and `catalog_management` for catalogs, `leads_retrieval` and `pages_manage_ads` for lead forms, and `pages_read_engagement` / `read_insights` for Page data. Lead form and Page insight tools also need the System User to have a role on the Page.
 4. Generate an access token and copy it.
 
 ### 2. Add to Claude Code
@@ -145,116 +145,170 @@ This server is **resource-first** for reads and **tool-first** for mutations. Li
 | `meta-ads://act_<id>/adspixels/<pixel_id>` | Pixel details |
 | `meta-ads://act_<id>/insights?...` | TSV performance insights with auto-async fallback |
 
-## Tools (57)
+## Tools (96)
 
-Mutation tools have a `⚠️ WRITE OPERATION` prefix in their descriptions so MCP clients render permission prompts clearly. **There is no mutation gate** — if the token is wired up, write tools are live.
+Write tools start with `⚠️ WRITE OPERATION` so MCP clients show clear permission prompts. **There is no mutation gate**: with a working token, write tools are live. New campaigns, ad sets and ads start PAUSED, and new automated rules start DISABLED.
 
-Every tool also carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`): reads are read-only; `create_*` / `duplicate_*` / `upload_*` / `add_*` / `send_*` are additive; `update_*` / `pause_*` / `resume_*` / `bulk_upsert_products` overwrite (destructive, idempotent); `delete_*` / `archive_*` / `remove_*` / `raw_graph_delete` are destructive; `raw_graph_post` is treated as destructive and non-idempotent.
+- **Dry runs:** pass `validate_only: true` when creating or updating campaigns, ad sets and ads, or creating creatives. Meta checks the request and saves nothing.
+- **Failed writes:** a write that may already have gone through isn't re-sent. The error has `outcome_unknown: true`; for campaigns, ad sets, ads and creatives it also has an `idempotency_key` you can pass back to retry without a duplicate.
+- **Unknown arguments are rejected**, so a misspelled setting can't be silently ignored. For Meta fields a tool doesn't list, use `extra` where available, or `raw_graph_post`.
+- **Annotations:** every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
 
 ### Raw Graph API
 | Tool | Description |
 |------|-------------|
-| `raw_graph_get` | Escape hatch for arbitrary Graph API GET calls |
-| `raw_graph_post` | Escape hatch for arbitrary Graph API POST calls |
-| `raw_graph_delete` | Escape hatch for arbitrary Graph API DELETE calls |
+| `raw_graph_get` | GET any Graph API path. `page_id` calls it with that Page's token |
+| `raw_graph_post` | POST to any Graph API path |
+| `raw_graph_delete` | DELETE any Graph API object |
 
 ### Insights
 | Tool | Description |
 |------|-------------|
-| `run_insights` | Account/campaign/adset/ad insights with TSV or JSON output and auto-async fallback |
-| `get_insights_job` | Inspect a Meta async insights report job |
+| `run_insights` | Insights at any level as TSV or JSON. Follows pages up to `limit` and switches to an async job for heavy queries |
+| `get_insights_job` | Status of an async insights job |
+| `get_insights_results` | Rows of a finished async job, page by page |
 
 ### Campaigns
 | Tool | Description |
 |------|-------------|
-| `create_campaign` | Create a campaign, defaulting to PAUSED |
-| `update_campaign` | Partially update a campaign |
-| `pause_campaign` | Set campaign status to PAUSED |
-| `resume_campaign` | Set campaign status to ACTIVE |
-| `archive_campaign` | Set campaign status to ARCHIVED |
+| `create_campaign` | Create a campaign (PAUSED by default) |
+| `update_campaign` | Change only the fields you pass |
+| `pause_campaign` | Set status to PAUSED |
+| `resume_campaign` | Set status to ACTIVE |
+| `archive_campaign` | Set status to ARCHIVED |
 | `delete_campaign` | Soft-delete a campaign |
-| `duplicate_campaign` | Copy a campaign, optionally with child objects |
+| `duplicate_campaign` | Copy a campaign, optionally with its ad sets and ads |
 
 ### Ad Sets
 | Tool | Description |
 |------|-------------|
-| `create_adset` | Create an ad set with targeting, budget, optimization, billing, and promoted object fields |
-| `update_adset` | Partially update an ad set |
-| `pause_adset` | Set ad set status to PAUSED |
-| `resume_adset` | Set ad set status to ACTIVE |
-| `archive_adset` | Set ad set status to ARCHIVED |
+| `create_adset` | Create an ad set: targeting, budget, bidding, destination, promoted object, attribution, DSA fields |
+| `update_adset` | Change only the fields you pass |
+| `pause_adset` | Set status to PAUSED |
+| `resume_adset` | Set status to ACTIVE |
+| `archive_adset` | Set status to ARCHIVED |
 | `delete_adset` | Soft-delete an ad set |
-| `duplicate_adset` | Copy an ad set, optionally with child ads |
+| `duplicate_adset` | Copy an ad set, optionally with its ads |
 
 ### Ads
 | Tool | Description |
 |------|-------------|
-| `create_ad` | Create an ad from an existing or inline creative spec |
-| `update_ad` | Partially update an ad |
-| `pause_ad` | Set ad status to PAUSED |
-| `resume_ad` | Set ad status to ACTIVE |
-| `archive_ad` | Set ad status to ARCHIVED |
+| `create_ad` | Create an ad from a saved or inline creative |
+| `update_ad` | Change only the fields you pass |
+| `duplicate_ad` | Copy an ad into the same or another ad set |
+| `preview_ad` | Preview an ad, a creative or an unsaved creative spec per placement |
+| `pause_ad` | Set status to PAUSED |
+| `resume_ad` | Set status to ACTIVE |
+| `archive_ad` | Set status to ARCHIVED |
 | `delete_ad` | Soft-delete an ad |
 
-### Creatives
+### Media and Creatives
 | Tool | Description |
 |------|-------------|
 | `upload_image` | Upload an image from a local path or public HTTPS URL |
-| `create_creative` | Create an ad creative from `object_story_spec` or `asset_feed_spec` |
-| `delete_creative` | Delete an unused ad creative |
+| `upload_video` | Upload a video from a local path (in chunks) or public HTTPS URL |
+| `get_video_status` | Check whether a video is ready, with its thumbnails |
+| `create_creative` | Create a creative: link, video, carousel, lead form, messaging, asset feed, existing post or partnership ad |
+| `update_creative` | Rename or relabel a creative (Meta allows no other changes) |
+| `delete_creative` | Delete an unused creative |
 
 ### Audiences
 | Tool | Description |
 |------|-------------|
-| `create_custom_audience` | Create a custom audience shell |
-| `add_users_to_audience` | Add customer-file users; raw PII is normalized and SHA256-hashed locally |
-| `remove_users_from_audience` | Remove customer-file users; raw PII is hashed locally before sending |
-| `update_audience` | Update audience metadata |
+| `create_custom_audience` | Create a customer-list, website, app or engagement audience |
+| `add_users_to_audience` | Add people; raw PII is normalized and hashed locally |
+| `remove_users_from_audience` | Remove people; hashed the same way |
+| `replace_audience_users` | Replace the whole member list |
+| `update_audience` | Update audience settings |
 | `delete_audience` | Delete a custom audience |
-| `create_lookalike` | Create a lookalike audience from a source custom audience |
+| `create_lookalike` | Create a lookalike audience |
 
-### Targeting Helpers
+### Targeting
 | Tool | Description |
 |------|-------------|
-| `search_interests` | Search Meta's ad-interest catalog |
-| `search_geo_locations` | Search Meta geo-targeting locations and return targeting keys |
-| `search_behaviors` | Browse/search behavioral targeting categories |
-| `build_targeting` | Build a Meta targeting JSON spec from countries, age/gender, interests, behaviors, audiences, devices, and platforms |
+| `search_targeting` | Search all detailed targeting for an account |
+| `search_interests` | Search interests |
+| `search_behaviors` | List or filter behaviors |
+| `search_geo_locations` | Search locations and get their keys |
+| `search_locales` | Find language IDs |
+| `validate_targeting` | Check whether targeting IDs or interest names still work |
+| `estimate_audience` | Estimate audience size for a targeting spec |
+| `build_targeting` | Build and check a targeting spec, including Advantage+ audience and placements |
 
-### Conversions API / Pixels
+### Conversions API and Pixels
 | Tool | Description |
 |------|-------------|
-| `send_conversion_events` | Send server-side CAPI events to a Pixel; user_data PII is hashed locally |
-| `read_pixel_events` | Read aggregate Pixel stats over a time window |
-| `list_pixels` | List Pixels accessible from an ad account |
+| `send_conversion_events` | Send web, app, store, CRM and messaging events; user data is hashed locally |
+| `get_dataset_quality` | Event match quality and related diagnostics |
+| `read_pixel_events` | Pixel event counts over time |
+| `list_pixels` | Pixels available to an ad account |
+| `create_pixel` | Create a pixel |
+| `list_custom_conversions` | List custom conversions |
+| `create_custom_conversion` | Create a custom conversion from a rule |
+| `update_custom_conversion` | Update a custom conversion |
+| `delete_custom_conversion` | Delete a custom conversion |
 
-### Catalogs / Dynamic Product Ads
+### Lead Ads
 | Tool | Description |
 |------|-------------|
-| `list_catalogs` | List product catalogs owned by a Business Manager |
-| `list_product_sets` | List product sets in a catalog |
-| `create_catalog` | Create a product catalog |
-| `create_product_set` | Create a product set inside a catalog |
-| `bulk_upsert_products` | Batch create/update/delete catalog products through `/items_batch` |
+| `list_lead_forms` | List a Page's lead forms |
+| `get_lead_form` | Read one form |
+| `create_lead_form` | Create a form (forms can't be edited later) |
+| `update_lead_form_status` | Activate, archive or delete a form |
+| `get_leads` | Read submitted leads for a form or ad |
+| `create_test_lead` | Submit a test lead |
+
+### Catalogs and Advantage+ Catalog Ads
+| Tool | Description |
+|------|-------------|
+| `list_catalogs` | List a business's catalogs |
+| `list_product_sets` | List product sets |
+| `create_catalog` | Create a catalog |
+| `create_product_set` | Create a product set |
+| `bulk_upsert_products` | Create, update or delete items in bulk |
+| `check_catalog_batch` | Status and errors of a bulk request |
+| `get_catalog_diagnostics` | Problems that keep items out of ads |
+| `create_product_feed` | Create a feed, optionally on a schedule |
+| `upload_product_feed` | Load a feed file once |
+| `get_feed_upload_status` | Item counts and errors of a feed upload |
 | `delete_product_set` | Delete a product set |
-| `delete_catalog` | Delete a catalog and its products/product sets |
-| `create_dpa_creative` | Create a Dynamic Product Ad creative referencing a product set |
+| `delete_catalog` | Delete a catalog and everything in it |
+| `create_dpa_creative` | Create a catalog ad creative |
+
+### Account
+| Tool | Description |
+|------|-------------|
+| `get_account_health` | Why an account may not deliver: status, payment, limits, failed checks |
+| `get_account_activity` | Change log |
+| `get_recommendations` | Meta's recommendations (read only) |
+| `get_minimum_budgets` | Minimum daily budgets by currency |
+| `get_dsa_recommendations` | Suggested EU payor and beneficiary |
+| `update_account_dsa_defaults` | Set the default EU payor and beneficiary |
+
+### Automated Rules
+| Tool | Description |
+|------|-------------|
+| `list_automated_rules` | List rules |
+| `create_automated_rule` | Create a rule (DISABLED by default) |
+| `update_automated_rule` | Update, enable or disable a rule |
+| `delete_automated_rule` | Delete a rule |
+| `get_rule_history` | What rules did and why runs failed |
 
 ### Business Manager
 | Tool | Description |
 |------|-------------|
-| `list_businesses` | List Business Managers visible to the token |
-| `list_business_ad_accounts` | List owned/client ad accounts for a Business Manager |
-| `list_business_pages` | List owned/client Pages for a Business Manager |
-| `list_business_pixels` | List owned/client Pixels for a Business Manager |
-| `list_business_system_users` | List System Users on a Business Manager |
+| `list_businesses` | Businesses visible to the token |
+| `list_business_ad_accounts` | Owned and client ad accounts |
+| `list_business_pages` | Owned and client Pages |
+| `list_business_pixels` | Owned and client pixels |
+| `list_business_system_users` | System Users |
 
 ### Page Engagement
 | Tool | Description |
 |------|-------------|
-| `list_post_comments` | List comments on a Page/ad post, optionally with replies |
-| `get_post_insights` | Read insights for a single post |
-| `get_page_insights` | Read page-level insights |
+| `list_post_comments` | Comments on a post |
+| `get_post_insights` | Insights for one post |
+| `get_page_insights` | Page insights |
 
 ## Configuration
 
@@ -264,7 +318,7 @@ Every tool also carries MCP annotations (`readOnlyHint`, `destructiveHint`, `ide
 | `META_ADS_ENV_FILE` | No | `.env` | Path to `.env` file (loaded if present, never overrides existing env) |
 | `META_ADS_APP_ID` | No | — | Meta App ID; required only for `scripts/create-test-account.ts` |
 | `META_ADS_APP_SECRET` | No | — | Enables `appsecret_proof` on every request |
-| `META_GRAPH_API_VERSION` | No | `v26.0` | Meta Graph API version |
+| `META_GRAPH_API_VERSION` | No | `v27.0` | Meta Graph API version |
 | `META_ADS_VALIDATE_AT_STARTUP` | No | `false` | Run a `GET /me` startup probe |
 | `META_ADS_RATE_LIMIT_THRESHOLD` | No | `75` | Usage percentage that triggers proactive backoff |
 | `META_ADS_DEFAULT_PAGE_SIZE` | No | `25` | Default page size for paginated reads |

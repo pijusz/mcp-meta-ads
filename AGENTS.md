@@ -6,45 +6,32 @@
 
 ```
 src/
-├── index.ts                      # Entry point (stdio transport)
-├── server.ts                     # McpServer creation + tool/resource registration
-├── auth/
-│   └── index.ts                  # Builds Authorization header from System User token
+├── index.ts                  # Entry point (stdio transport)
+├── server.ts                 # McpServer creation + registration
+├── auth/index.ts             # Authorization header, appsecret_proof (System User or Page token)
+├── config/env.ts             # Zod-validated env loading
 ├── services/
-│   ├── meta-graph-api.ts         # Central Graph client (graphFetch + rate-limit awareness + async insights)
-│   ├── pii.ts                    # SHA256 + normalization rules per Meta spec
-│   ├── targeting-builder.ts      # Builder helpers (interest/geo/behavior lookups → targeting spec)
-│   ├── upload.ts                 # adimages + advideos upload (local file → hash/id + transcoding poll)
-│   └── format.ts                 # JSON / TSV response formatters
+│   ├── meta-graph-api.ts     # graphFetch, graphPaginate, retries, rate limits, Page tokens
+│   ├── insights.ts           # Sync → async insights, paging, compact output
+│   ├── pii.ts                # Normalization + SHA256 per Meta's spec
+│   └── upload.ts             # Image download checks, chunked video upload
 ├── tools/
-│   ├── index.ts                  # Barrel: registers all tools on server
-│   ├── accounts.ts               # (TBD)
-│   ├── campaigns.ts              # campaign mutations
-│   ├── adsets.ts                 # ad set mutations
-│   ├── ads.ts                    # ad mutations
-│   ├── creatives.ts              # creative create + asset upload
-│   ├── audiences.ts              # custom audiences + lookalikes + PII upload
-│   ├── insights.ts               # run_insights (sync→async auto)
-│   ├── targeting.ts              # search_interests / search_geo_locations / build_targeting
-│   ├── capi.ts                   # send_conversion_events
-│   ├── catalogs.ts               # catalogs / DPA
-│   └── engagement.ts             # comment read / page insights
-├── resources/
-│   ├── index.ts                  # Registers all `meta-ads://...` resources
-│   ├── accounts.ts
-│   ├── campaigns.ts
-│   ├── adsets.ts
-│   ├── ads.ts
-│   ├── creatives.ts
-│   ├── audiences.ts
-│   └── insights.ts
-├── config/
-│   └── env.ts                    # Zod-validated env loading
-├── types.ts                      # Shared types
+│   ├── index.ts              # Registers all tools
+│   ├── campaigns.ts, adsets.ts, ads.ts
+│   ├── creatives.ts, media.ts
+│   ├── audiences.ts, targeting.ts
+│   ├── capi.ts, conversions.ts   # Events and pixel stats / custom conversions, dataset quality
+│   ├── leads.ts, catalogs.ts, engagement.ts
+│   ├── account.ts, business.ts, rules.ts
+│   └── insights.ts, raw.ts
+├── resources/                # `meta-ads://...` reads; shared code in _helpers.ts
 └── utils/
-    ├── account-id.ts             # normalizeActId() — "123" → "act_123"
-    ├── logger.ts                 # stderr-only logger
-    └── errors.ts                 # Translate Meta error subcodes → clear messages
+    ├── schemas.ts            # Shared inputs: status, budget, promoted_object, validate_only, extra
+    ├── register-tool.ts      # readTool / writeTool: annotations, strict arguments
+    ├── tool-response.ts      # ok / fail / run, token redaction
+    ├── errors.ts             # MetaApiError + hints by error code
+    ├── mutations.ts          # Status tools (pause / resume / archive)
+    └── account-id.ts, logger.ts, pagination.ts, tsv.ts
 ```
 
 ## Authentication
@@ -58,10 +45,23 @@ If `META_ADS_APP_SECRET` is set, all requests include an `appsecret_proof` query
 ### Path style
 
 ```ts
-// Always include the version
-const path = `${env.META_GRAPH_API_VERSION}/act_${accountId}/campaigns`;
-graphFetch(path, { params: { fields: "id,name,status" } });
+// graphFetch adds the pinned version when the path has none
+graphFetch(`${normalizeActId(accountId)}/campaigns`, { params: { fields: "id,name,status" } });
 ```
+
+### Retries
+
+Ad writes can create duplicates, so `graphFetch` re-sends after a timeout, network error or 5xx only when repeating is safe:
+
+- GET and DELETE requests.
+- Writes marked `repeatable: true`. Use it when sending the same body twice gives the same result (status changes, updates).
+- Creates on `act_X/{campaigns,adsets,ads,adcreatives}`, which carry an `X-Client-Idempotent-Key`. Meta supports the key only there, and not with `validate_only`.
+
+Other failed writes return `outcome_unknown: true`. Throttled requests are retried for any method when the wait is short; otherwise the error has `retry_after_seconds`.
+
+### Page tokens
+
+Lead forms and Page insights need a Page token. Get one with `getPageAccessToken(pageId)` and pass it as `accessToken`. `ok()`, `fail()` and the resource helpers redact tokens; don't build responses around them.
 
 ### Field selection
 
@@ -69,7 +69,7 @@ Meta returns minimal fields by default. **Always pass `?fields=...`** with exact
 
 ### Pagination
 
-Cursor-based. Reads return one page + `next_cursor`. Caller passes `cursor` on the next call. Don't auto-follow `paging.next` unless explicitly asked.
+Cursor-based. Reads return one page + `next_cursor`. Caller passes `cursor` on the next call. Insights are the exception: they follow pages up to `limit`.
 
 ### Date ranges (insights)
 
@@ -85,11 +85,11 @@ Two forms:
 
 ### Async insights
 
-`run_insights` tool tries sync first. On `error_subcode === 1487504` (or estimated rows × cols > heuristic), it transparently:
+`run_insights` tries sync first. When Meta says the query is too heavy (subcodes 1487534, 1504018, 1504038), it:
 
 1. `POST /act_X/insights` with same body → returns `{ report_run_id }`
 2. Poll `GET /report_run_id?fields=async_status,async_percent_completion` until `async_status === "Job Completed"`
-3. `GET /report_run_id/insights?fields=...` → paginate results
+3. `GET /report_run_id/insights?fields=...` → paginate results. If polling times out, the caller continues with `get_insights_job` and `get_insights_results`
 
 Timeout/poll cadence is configurable via `META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS` / `META_ADS_INSIGHTS_ASYNC_POLL_MS`.
 
@@ -97,10 +97,11 @@ Timeout/poll cadence is configurable via `META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS` / 
 
 1. Create or edit a file in `src/tools/`
 2. Export a `registerXTools(server: McpServer)` function
-3. Register via `readTool` / `writeTool` (`utils/register-tool.ts`, wraps `server.registerTool`). MCP annotations are derived from the tool name: `delete_*`/`archive_*`/`remove_*` → destructive + idempotent; `update_*`/`pause_*`/`resume_*` → destructive (overwrite) + idempotent; `create_*`/`duplicate_*`/`upload_*`/`add_*`/`send_*` → additive. Anything else defaults to destructive, non-idempotent
-4. Handler must return `{ content: [{ type: "text", text }] }`
+3. Register via `readTool` / `writeTool` (`utils/register-tool.ts`, wraps `server.registerTool`). MCP annotations are derived from the tool name; check `annotationsFor` when you add a new prefix, since unknown names default to destructive. Arguments are strict: unknown ones are rejected
+4. Wrap handlers in `run()` or return `ok()` / `fail()`. Reuse inputs from `utils/schemas.ts`
 5. Import and call registration in `src/tools/index.ts`
 6. Mutation tool descriptions start with **⚠️ WRITE OPERATION**
+7. Add the tool to the README table; `tests/docs.test.ts` checks it
 
 ## Adding new resources
 
