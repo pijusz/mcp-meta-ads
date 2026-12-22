@@ -1,4 +1,4 @@
-import { MetaApiError } from "@/utils/errors";
+import { errorPayload, MetaApiError } from "@/utils/errors";
 
 /**
  * Shared MCP tool-response helpers. Every tool file used to define local
@@ -22,32 +22,12 @@ export function ok(payload: unknown) {
   };
 }
 
-/**
- * Error response. Translates MetaApiError into the structured `{ error: {...} }`
- * payload with all the fields callers want for diagnosis (code, subcode, hint,
- * fbtrace_id). Non-MetaApiError values surface just `message`.
- */
+/** Error response with everything callers need to diagnose it. */
 export function fail(err: unknown) {
-  const payload =
-    err instanceof MetaApiError
-      ? {
-          error: {
-            message: err.message,
-            type: err.type,
-            code: err.code,
-            subcode: err.subcode,
-            fbtrace_id: err.fbtraceId,
-            hint: err.hint,
-            status: err.status,
-            // Meta's own human-readable diagnostic — far more useful than `message`
-            // (which is often just "Invalid parameter"). Surface only when present.
-            ...(err.userTitle && { user_title: err.userTitle }),
-            ...(err.userMsg && { user_msg: err.userMsg }),
-          },
-        }
-      : { error: { message: (err as Error).message ?? String(err) } };
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+    content: [
+      { type: "text" as const, text: JSON.stringify(errorPayload(err), null, 2) },
+    ],
     isError: true as const,
   };
 }

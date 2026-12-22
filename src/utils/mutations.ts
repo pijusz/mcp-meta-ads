@@ -47,6 +47,7 @@ export function registerStatusTool<Args extends ZodRawShape>(
       const res = await graphFetch<{ success: boolean }>(id, {
         method: "POST",
         body: { status: config.targetStatus },
+        repeatable: true,
       });
       return ok({
         [config.idField]: id,

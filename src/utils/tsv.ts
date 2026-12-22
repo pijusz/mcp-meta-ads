@@ -9,11 +9,9 @@
 export function rowsToTsv(rows: Array<Record<string, unknown>>): string {
   if (rows.length === 0) return "";
 
-  // Headers = union of keys from the first 50 rows. First row alone misses
-  // sparse fields that only appear in later rows (common with breakdowns
-  // returning different action_type sets per row).
+  // Union over all rows: Meta omits empty fields, so any row can add a column.
   const cols = new Set<string>();
-  for (const row of rows.slice(0, 50)) {
+  for (const row of rows) {
     for (const k of Object.keys(row)) cols.add(k);
   }
   const headers = Array.from(cols);

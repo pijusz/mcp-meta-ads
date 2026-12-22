@@ -24,16 +24,34 @@ const HINTS: Record<string, string> = {
   "613": "Calls to this api have exceeded the rate limit.",
   "80000": "Ads Insights Business Use Case rate limit — backing off.",
   "80001": "Pages Business Use Case rate limit — backing off.",
-  "80002": "Custom Audience Business Use Case rate limit — backing off.",
+  "80002": "Instagram Business Use Case rate limit — backing off.",
+  "80003": "Custom Audience Business Use Case rate limit — backing off.",
   "80004": "Ads Management Business Use Case rate limit — backing off.",
+  "80009": "Catalog Management Business Use Case rate limit — backing off.",
+  "80014": "Catalog Batch Business Use Case rate limit — backing off.",
   // code:subcode
+  "613:1487632": "Ad set budget changed more than 4 times in an hour — wait an hour.",
+  "613:1487225": "Ad creation limit reached for this account.",
+  "17:1885172": "Account spend limit changed too many times today.",
+  "100:1349016":
+    "This idempotency key was already used with different parameters — omit it, or resend the original parameters.",
+  "100:1487534": "Insights query returns too much data for one call.",
+  "100:1504018": "Insights query timed out — narrow it or let it run async.",
+  "2:1504038": "Insights query timed out — narrow it or let it run async.",
+  "2:1504041": "Invalid insights breakdown combination.",
+  "100:3858079":
+    "EU targeting needs dsa_payor on the ad set (or default_dsa_payor on the account).",
+  "100:3858081":
+    "EU targeting needs dsa_beneficiary on the ad set (or default_dsa_beneficiary on the account).",
+  "100:4834002": "Ad set budget sharing can't be combined with a campaign budget.",
+  "100:4834005": "Ad set budget sharing needs a campaign bid_strategy.",
+  "100:4834011":
+    "Campaigns without a campaign budget must set is_adset_budget_sharing_enabled.",
   "100:33": "Object doesn't exist or you don't have access.",
   "100:458": "User access expired — re-authorize.",
   "100:1487006": "Invalid parameter — verify the field shape against Meta's schema.",
   "100:1487079": "Invalid ad creative spec.",
   "100:1487390": "Adcreative create failed — bad combination of fields.",
-  "100:1487504":
-    "Ad creative missing call-to-action or required object_story_spec field.",
   "100:1815105": "Invalid ad image / video reference.",
   "100:1885183":
     "Meta App is in Development mode — switch it to Live in Meta App Dashboard → App Mode before creating ad creatives.",
@@ -41,7 +59,6 @@ const HINTS: Record<string, string> = {
   "190:460": "Password changed; token revoked. Regenerate the System User token.",
   "190:463": "Session expired — regenerate the token.",
   "190:467": "Token invalid — regenerate the System User token.",
-  ":1487504": "Insights query too large — auto-async will engage.",
   ":2446079": "Business Use Case rate limit — backing off.",
 };
 
@@ -57,6 +74,10 @@ export interface MetaErrorInfo {
   userMsg?: string;
   /** Short title that pairs with userMsg. */
   userTitle?: string;
+  /** Meta's own is_transient flag. */
+  isTransient?: boolean;
+  /** No HTTP response arrived (timeout, DNS, reset). */
+  isNetwork?: boolean;
   raw?: unknown;
 }
 
@@ -69,7 +90,15 @@ export class MetaApiError extends Error {
   readonly status?: number;
   readonly userMsg?: string;
   readonly userTitle?: string;
+  readonly isTransient: boolean;
+  readonly isNetwork: boolean;
   readonly raw?: unknown;
+  /** How long Meta asked callers to wait. */
+  retryAfterMs?: number;
+  /** A write failed in a way that doesn't show whether Meta applied it. */
+  outcomeUnknown?: boolean;
+  /** Key to repeat a failed create with, without risking a duplicate. */
+  idempotencyKey?: string;
 
   constructor(info: MetaErrorInfo) {
     super(info.message);
@@ -82,6 +111,8 @@ export class MetaApiError extends Error {
     this.status = info.status;
     this.userMsg = info.userMsg;
     this.userTitle = info.userTitle;
+    this.isTransient = info.isTransient ?? false;
+    this.isNetwork = info.isNetwork ?? false;
     this.raw = info.raw;
   }
 }
@@ -130,6 +161,38 @@ export function parseGraphError(status: number, body: unknown): MetaApiError {
     userMsg: typeof err.error_user_msg === "string" ? err.error_user_msg : undefined,
     userTitle:
       typeof err.error_user_title === "string" ? err.error_user_title : undefined,
+    isTransient: err.is_transient === true,
     raw: body,
   });
+}
+
+/** JSON-safe error payload shared by tools and resources. */
+export function errorPayload(err: unknown): { error: Record<string, unknown> } {
+  if (!(err instanceof MetaApiError)) {
+    return { error: { message: err instanceof Error ? err.message : String(err) } };
+  }
+  return {
+    error: {
+      message: err.message,
+      type: err.type,
+      code: err.code,
+      subcode: err.subcode,
+      fbtrace_id: err.fbtraceId,
+      hint: err.hint,
+      status: err.status,
+      // Meta's own explanation; `message` is often just "Invalid parameter".
+      ...(err.userTitle && { user_title: err.userTitle }),
+      ...(err.userMsg && { user_msg: err.userMsg }),
+      ...(err.retryAfterMs && {
+        retry_after_seconds: Math.ceil(err.retryAfterMs / 1000),
+      }),
+      ...(err.outcomeUnknown && {
+        outcome_unknown: true,
+        next_step: err.idempotencyKey
+          ? "Meta may have applied this. Repeat the call with identical arguments plus this idempotency_key to get the original result without creating a duplicate."
+          : "Meta may have applied this. Check whether the change exists before trying again.",
+      }),
+      ...(err.idempotencyKey && { idempotency_key: err.idempotencyKey }),
+    },
+  };
 }

@@ -2,30 +2,16 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { graphFetch, graphPaginate } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
-import { MetaApiError } from "@/utils/errors";
+import { errorPayload } from "@/utils/errors";
 import { paginationParams } from "@/utils/pagination";
 
 export function errorContents(uri: string, err: unknown) {
-  const payload =
-    err instanceof MetaApiError
-      ? {
-          error: {
-            message: err.message,
-            type: err.type,
-            code: err.code,
-            subcode: err.subcode,
-            fbtrace_id: err.fbtraceId,
-            hint: err.hint,
-            status: err.status,
-          },
-        }
-      : { error: { message: (err as Error).message ?? String(err) } };
   return {
     contents: [
       {
         uri,
         mimeType: "application/json",
-        text: JSON.stringify(payload, null, 2),
+        text: JSON.stringify(errorPayload(err), null, 2),
       },
     ],
   };
@@ -56,7 +42,7 @@ export function registerListResource(server: McpServer, cfg: ListResourceConfig)
     server,
     cfg,
     `${cfg.name}-query`,
-    `${cfg.uriTemplate}{query}`,
+    `${cfg.uriTemplate}?{+query}`,
   );
 }
 
@@ -123,7 +109,7 @@ export function registerSingleResource(
     server,
     cfg,
     `${cfg.name}-query`,
-    `${cfg.uriTemplate}{query}`,
+    `${cfg.uriTemplate}?{+query}`,
   );
 }
 

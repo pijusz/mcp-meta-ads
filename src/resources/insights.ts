@@ -20,7 +20,7 @@ export function registerInsightsResources(server: McpServer): void {
   registerInsightsResourceVariant(
     server,
     "insights-query",
-    "meta-ads://act_{accountId}/insights{query}",
+    "meta-ads://act_{accountId}/insights?{+query}",
   );
 }
 
@@ -35,7 +35,7 @@ function registerInsightsResourceVariant(
     {
       title: "Ad account insights",
       description:
-        "Performance metrics. Supports ?level, ?fields, ?breakdowns, ?action_breakdowns, ?date_preset OR ?time_range.since+?time_range.until, ?time_increment, ?action_attribution_windows, ?filtering, ?limit, ?compact. Auto-falls back to async when Meta requires it.",
+        "Performance metrics. Supports ?level, ?fields, ?breakdowns, ?action_breakdowns, ?date_preset OR ?time_range.since+?time_range.until, ?time_increment, ?action_attribution_windows, ?filtering, ?limit, ?after, ?compact. Auto-falls back to async when Meta requires it.",
       mimeType: "text/tab-separated-values",
       annotations: { audience: ["assistant"], priority: 0.95 },
     },
@@ -45,13 +45,17 @@ function registerInsightsResourceVariant(
           Array.isArray(vars.accountId) ? vars.accountId[0] : vars.accountId,
         );
         const query = parseInsightsParams(uri.searchParams);
-        const { data } = await runInsights(actId, query);
+        const { data, next_cursor, notes } = await runInsights(actId, query);
+        const comments = [
+          ...(next_cursor ? [`MORE ROWS AVAILABLE; add after=${next_cursor}`] : []),
+          ...notes,
+        ].map((c) => `# ${c}\n`);
         return {
           contents: [
             {
               uri: uri.href,
               mimeType: "text/tab-separated-values",
-              text: rowsToTsv(data),
+              text: comments.join("") + rowsToTsv(data),
             },
           ],
         };
@@ -127,6 +131,8 @@ function parseInsightsParams(params: URLSearchParams): InsightsQuery {
     }
     query.limit = parsedLimit;
   }
+  const after = params.get("after");
+  if (after) query.after = after;
   if (params.get("compact") === "true") query.compact = true;
   return query;
 }
