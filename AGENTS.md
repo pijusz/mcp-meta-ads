@@ -14,6 +14,7 @@ src/
 │   ├── meta-graph-api.ts     # graphFetch, graphPaginate, retries, rate limits, Page tokens
 │   ├── insights.ts           # Sync → async insights, paging, compact output
 │   ├── pii.ts                # Normalization + SHA256 per Meta's spec
+│   ├── audience-upload.ts    # Customer lists: checks, batches, session, partial failures
 │   ├── csv.ts                # CSV parsing for audience files
 │   └── upload.ts             # Image download checks, chunked video upload
 ├── tools/
@@ -31,7 +32,7 @@ src/
     ├── register-tool.ts      # readTool / writeTool: annotations, strict arguments
     ├── tool-response.ts      # ok / fail / run, token redaction
     ├── errors.ts             # MetaApiError + hints by error code
-    ├── mutations.ts          # Status tools (pause / resume / archive)
+    ├── mutations.ts          # Create, update, status and delete: retries, dry run, `extra`
     └── account-id.ts, logger.ts, pagination.ts, tsv.ts
 ```
 
@@ -99,7 +100,7 @@ Timeout/poll cadence is configurable via `META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS` / 
 1. Create or edit a file in `src/tools/`
 2. Export a `registerXTools(server: McpServer)` function
 3. Register via `readTool` / `writeTool` (`utils/register-tool.ts`, wraps `server.registerTool`). MCP annotations come from the verb the name starts with, and unknown verbs default to destructive. When the verb misleads, pass annotations as the last argument. Arguments are strict: unknown ones are rejected
-4. Wrap handlers in `run()`. Reuse inputs from `utils/schemas.ts`, and `updateObject`, `registerStatusTool` and `registerDeleteTool` from `utils/mutations.ts`: they handle safe retries and failures reported inside a 200
+4. Wrap handlers in `run()`. Reuse inputs from `utils/schemas.ts`, and `createObject`, `updateObject`, `registerStatusTool` and `registerDeleteTool` from `utils/mutations.ts`: they handle safe retries, dry runs and failures reported inside a 200. Put checks in their `finish` step, which sees the body after `extra` is merged
 5. Import and call registration in `src/tools/index.ts`
 6. Mutation tool descriptions start with **⚠️ WRITE OPERATION**
 7. Add the tool to the README table; `tests/docs.test.ts` checks it

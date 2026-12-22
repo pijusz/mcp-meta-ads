@@ -7,6 +7,7 @@ import { getEnv } from "@/config/env";
 import { errorContents } from "@/resources/_helpers";
 import { cached, tokenKey } from "@/services/cache";
 import { graphPaginate, validateToken } from "@/services/meta-graph-api";
+import { paginationParams } from "@/utils/pagination";
 import { redactTokens } from "@/utils/tool-response";
 
 const ACCOUNTS_TTL_MS = 5 * 60 * 1000; // 5 min — accounts list rarely changes
@@ -75,25 +76,17 @@ export function registerAccountResources(server: McpServer): void {
   const readAccounts = async (uri: URL) => {
     try {
       const fields = uri.searchParams.get("fields") ?? ACCOUNT_FIELDS;
-      const cursor = uri.searchParams.get("cursor");
-      const limit = uri.searchParams.get("limit");
-      const parsedLimit = limit ? Number.parseInt(limit, 10) : undefined;
-      if (limit && !Number.isFinite(parsedLimit)) {
-        throw new Error(`Invalid limit: ${limit}`);
-      }
+      const paging = paginationParams(uri.searchParams);
 
       // Cache the first page of the default field set per-token. Paginated /
       // custom-fields requests skip the cache (they're rare and the cache key
       // surface would explode). Auth errors elsewhere will invalidate this
       // (see graphFetch 401/403 handler).
       const isDefaultFirstPage =
-        !cursor && parsedLimit === undefined && fields === ACCOUNT_FIELDS;
+        Object.keys(paging).length === 0 && fields === ACCOUNT_FIELDS;
 
-      const params: Record<string, string | number | undefined> = { fields };
-      if (cursor) params.cursor = cursor;
-      if (parsedLimit !== undefined) params.limit = parsedLimit;
-
-      const fetchAccounts = () => graphPaginate<AdAccount>("me/adaccounts", { params });
+      const fetchAccounts = () =>
+        graphPaginate<AdAccount>("me/adaccounts", { params: { fields, ...paging } });
 
       const body = isDefaultFirstPage
         ? await cached(

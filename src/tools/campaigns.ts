@@ -3,7 +3,12 @@ import { z } from "zod";
 import { graphFetch } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
-import { registerDeleteTool, registerStatusTool, updateObject } from "@/utils/mutations";
+import {
+  createObject,
+  registerDeleteTool,
+  registerStatusTool,
+  updateObject,
+} from "@/utils/mutations";
 import { writeTool } from "@/utils/register-tool";
 import {
   ACCOUNT_ID,
@@ -17,9 +22,8 @@ import {
   PROMOTED_OBJECT,
   STATUS,
   VALIDATE_ONLY,
-  withValidateOnly,
 } from "@/utils/schemas";
-import { run, stripUndefined } from "@/utils/tool-response";
+import { run } from "@/utils/tool-response";
 
 /**
  * Campaign mutation tools.
@@ -57,9 +61,9 @@ const SPECIAL_AD_CATEGORY = z.enum([
 
 /**
  * Drop fields that Meta rejects, ignores, or that introduce legacy-ASC/AAC risk.
- * Called on every create / update body before send.
+ * Then check what's left. Runs on every create / update body before send.
  */
-function sanitizeCampaignBody(body: Record<string, unknown>): Record<string, unknown> {
+function checkCampaign(body: Record<string, unknown>): Record<string, unknown> {
   const {
     // v25.0: removed from campaign creation. Was historically used to opt
     // into legacy ASC ("AUTOMATED_SHOPPING_ADS") and AAC ("AUTOMATED_APP_ADS"),
@@ -73,11 +77,8 @@ function sanitizeCampaignBody(body: Record<string, unknown>): Record<string, unk
     is_eligible_for_sac_campaigns: _eligible,
     ...clean
   } = body;
+  assertPromotedObject(clean.promoted_object);
   return clean;
-}
-
-interface CampaignCreateResponse {
-  id: string;
 }
 
 interface CampaignCopyResponse {
@@ -129,40 +130,27 @@ export function registerCampaignTools(server: McpServer): void {
       idempotency_key: IDEMPOTENCY_KEY,
       extra: EXTRA,
     },
-    run(async (args) => {
-      const actId = normalizeActId(args.account_id);
-
-      assertPromotedObject(args.promoted_object);
-      if (args.daily_budget !== undefined && args.lifetime_budget !== undefined) {
-        throw new MetaApiError({
-          message: "Pass daily_budget or lifetime_budget, not both.",
-        });
-      }
-
-      // Meta rejects a campaign without a budget unless this flag is explicit.
-      const noCampaignBudget =
-        args.daily_budget === undefined && args.lifetime_budget === undefined;
-      const adsetSharing =
-        args.is_adset_budget_sharing_enabled ?? (noCampaignBudget ? false : undefined);
-
-      const { account_id, extra, validate_only, idempotency_key, ...fields } = args;
-      const body = withValidateOnly(
-        sanitizeCampaignBody({
-          ...stripUndefined({
-            ...fields,
-            is_adset_budget_sharing_enabled: adsetSharing,
-          }),
-          ...extra,
-        }),
+    run(({ account_id, extra, validate_only, idempotency_key, ...fields }) =>
+      createObject(`${normalizeActId(account_id)}/campaigns`, fields, {
+        extra,
         validate_only,
-      );
-      const res = await graphFetch<CampaignCreateResponse>(`${actId}/campaigns`, {
-        method: "POST",
-        body,
-        idempotencyKey: idempotency_key,
-      });
-      return validate_only ? { validated: true } : { id: res.id, status: args.status };
-    }),
+        idempotency_key,
+        finish: (merged) => {
+          const body = checkCampaign(merged);
+          const daily = body.daily_budget != null;
+          const lifetime = body.lifetime_budget != null;
+          if (daily && lifetime) {
+            throw new MetaApiError({
+              message: "Pass daily_budget or lifetime_budget, not both.",
+            });
+          }
+          // Meta rejects a campaign without a budget unless this flag is explicit.
+          return daily || lifetime
+            ? body
+            : { is_adset_budget_sharing_enabled: false, ...body };
+        },
+      }),
+    ),
   );
 
   writeTool(
@@ -192,18 +180,14 @@ migrate_to_advantage_plus converts a legacy Advantage+ shopping/app campaign, ke
       validate_only: VALIDATE_ONLY,
       extra: EXTRA,
     },
-    run(async (args) => {
-      const { campaign_id, extra, validate_only, ...rest } = args;
-      assertPromotedObject(rest.promoted_object);
-      const body = sanitizeCampaignBody({
-        ...stripUndefined(rest),
-        ...(extra ?? {}),
-      });
-      return {
-        campaign_id,
-        ...(await updateObject(campaign_id, body, { validateOnly: validate_only })),
-      };
-    }),
+    run(async ({ campaign_id, extra, validate_only, ...fields }) => ({
+      campaign_id,
+      ...(await updateObject(campaign_id, fields, {
+        extra,
+        validate_only,
+        finish: checkCampaign,
+      })),
+    })),
   );
 
   registerStatusTool(server, {

@@ -4,7 +4,12 @@ import { graphFetch } from "@/services/meta-graph-api";
 import { assertCreativeSpec } from "@/tools/creatives";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
-import { registerDeleteTool, registerStatusTool, updateObject } from "@/utils/mutations";
+import {
+  createObject,
+  registerDeleteTool,
+  registerStatusTool,
+  updateObject,
+} from "@/utils/mutations";
 import { readTool, writeTool } from "@/utils/register-tool";
 import {
   ACCOUNT_ID,
@@ -16,7 +21,6 @@ import {
   JSON_OBJECT,
   STATUS,
   VALIDATE_ONLY,
-  withValidateOnly,
 } from "@/utils/schemas";
 import { run, stripUndefined } from "@/utils/tool-response";
 
@@ -42,6 +46,11 @@ const AD_FIELDS = {
     .describe("ISO 8601. Sales and app promotion only."),
   ad_schedule_end_time: z.string().optional(),
 };
+
+function checkAd(body: Record<string, unknown>): Record<string, unknown> {
+  assertCreativeSpec(body.creative);
+  return body;
+}
 
 interface AdPreview {
   body?: string;
@@ -75,16 +84,14 @@ Build the creative with create_creative, then pass creative: { creative_id }. An
       idempotency_key: IDEMPOTENCY_KEY,
       extra: EXTRA,
     },
-    run(async (args) => {
-      const { account_id, validate_only, idempotency_key, extra, ...fields } = args;
-      assertCreativeSpec(fields.creative);
-      const res = await graphFetch<{ id?: string }>(`${normalizeActId(account_id)}/ads`, {
-        method: "POST",
-        body: withValidateOnly({ ...stripUndefined(fields), ...extra }, validate_only),
-        idempotencyKey: idempotency_key,
-      });
-      return validate_only ? { validated: true } : { id: res.id, status: args.status };
-    }),
+    run(({ account_id, validate_only, idempotency_key, extra, ...fields }) =>
+      createObject(`${normalizeActId(account_id)}/ads`, fields, {
+        extra,
+        validate_only,
+        idempotency_key,
+        finish: checkAd,
+      }),
+    ),
   );
 
   writeTool(
@@ -102,15 +109,10 @@ Build the creative with create_creative, then pass creative: { creative_id }. An
       validate_only: VALIDATE_ONLY,
       extra: EXTRA,
     },
-    run(async (args) => {
-      const { ad_id, validate_only, extra, ...fields } = args;
-      const body = { ...stripUndefined(fields), ...extra };
-      if (fields.creative) assertCreativeSpec(fields.creative);
-      return {
-        ad_id,
-        ...(await updateObject(ad_id, body, { validateOnly: validate_only })),
-      };
-    }),
+    run(async ({ ad_id, validate_only, extra, ...fields }) => ({
+      ad_id,
+      ...(await updateObject(ad_id, fields, { extra, validate_only, finish: checkAd })),
+    })),
   );
 
   writeTool(
@@ -129,7 +131,7 @@ Build the creative with create_creative, then pass creative: { creative_id }. An
     },
     run(async (args) => {
       const { ad_id, rename_prefix, rename_suffix, ...fields } = args;
-      if (fields.creative_parameters) assertCreativeSpec(fields.creative_parameters);
+      assertCreativeSpec(fields.creative_parameters);
       const rename_options = stripUndefined({ rename_prefix, rename_suffix });
       const res = await graphFetch<{ copied_ad_id?: string }>(`${ad_id}/copies`, {
         method: "POST",
@@ -172,7 +174,7 @@ Common ad_format values: MOBILE_FEED_STANDARD, DESKTOP_FEED_STANDARD, FACEBOOK_S
       if (creative && !account_id) {
         throw new MetaApiError({ message: "creative needs account_id." });
       }
-      if (creative) assertCreativeSpec(creative);
+      assertCreativeSpec(creative);
       const path = creative
         ? `${normalizeActId(account_id as string)}/generatepreviews`
         : `${ad_id ?? creative_id}/previews`;

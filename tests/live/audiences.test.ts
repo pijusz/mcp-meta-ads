@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { preparePeople, uploadPeople } from "@/services/audience-upload";
 import { graphFetch } from "@/services/meta-graph-api";
-import { buildAudienceBody, buildUserUpload } from "@/tools/audiences";
+import { buildAudienceBody } from "@/tools/audiences";
 import {
   createRegistry,
   getTestAccountId,
@@ -42,18 +43,9 @@ describe.skipIf(!liveBusinessAttachedTestsEnabled())(
         "mcp-test-user-2@example.invalid",
         "mcp-test-user-3@example.invalid",
       ];
-      const { body } = buildUserUpload({
-        emails: testEmails,
-        estimated_num_total: testEmails.length,
-      });
-      const addRes = await graphFetch<{
-        num_received?: number;
-        num_invalid_entries?: number;
-        session_id?: number;
-      }>(`${created.id}/users`, {
-        method: "POST",
-        body,
-      });
+      const rows = testEmails.map((email) => [email]);
+      const people = preparePeople("add", { schema: ["EMAIL"], rows });
+      const addRes = await uploadPeople(created.id, people);
       // Meta returns num_received counting valid rows.
       // The actual audience size update is async (can take minutes to
       // reflect in `approximate_count_*`) — we just assert receipt here.

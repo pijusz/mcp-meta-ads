@@ -3,10 +3,16 @@ import { z } from "zod";
 import { graphFetch } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
-import { registerDeleteTool, registerStatusTool, updateObject } from "@/utils/mutations";
+import {
+  createObject,
+  registerDeleteTool,
+  registerStatusTool,
+  updateObject,
+} from "@/utils/mutations";
 import { writeTool } from "@/utils/register-tool";
 import {
   ACCOUNT_ID,
+  asObject,
   assertPromotedObject,
   BID_STRATEGY,
   BUDGET,
@@ -18,9 +24,8 @@ import {
   PROMOTED_OBJECT,
   STATUS,
   VALIDATE_ONLY,
-  withValidateOnly,
 } from "@/utils/schemas";
-import { run, stripUndefined } from "@/utils/tool-response";
+import { run } from "@/utils/tool-response";
 
 /**
  * Ad set mutation tools. Same pattern as campaigns.ts.
@@ -171,66 +176,61 @@ const ADSET_FIELDS = {
   value_rules_applied: z.boolean().optional(),
 };
 
-interface AdSetCreateResponse {
-  id: string;
-}
+type Body = Record<string, unknown>;
 
 interface AdSetCopyResponse {
   copied_adset_id?: string;
   ad_object_ids?: Array<Record<string, string>>;
 }
 
-/**
- * Merge an explicit Advantage+ audience flag into a targeting spec without
- * dropping other targeting_automation keys.
- */
-function withAdvantageAudience(
-  targeting: Record<string, unknown>,
-  advantageAudience: 0 | 1 | undefined,
-): Record<string, unknown> {
-  if (advantageAudience === undefined) return targeting;
-  const existing = targeting.targeting_automation;
-  const automation =
-    existing && typeof existing === "object" && !Array.isArray(existing)
-      ? (existing as Record<string, unknown>)
-      : {};
-  return {
-    ...targeting,
-    targeting_automation: { ...automation, advantage_audience: advantageAudience },
-  };
+/** Turn the ROAS ratio into Meta's bid_constraints. Meta scales ROAS by 10,000. */
+function roasFloor(ratio: number | undefined) {
+  return ratio === undefined
+    ? undefined
+    : { roas_average_floor: Math.round(ratio * 10_000) };
+}
+
+/** Amounts a new ad set needs. Updates may omit them: the ad set may already have one. */
+function assertBidComplete({ bid_strategy, bid_amount, bid_constraints }: Body): void {
+  const needsAmount =
+    bid_strategy === "COST_CAP" || bid_strategy === "LOWEST_COST_WITH_BID_CAP";
+  if (needsAmount && bid_amount == null) {
+    throw new MetaApiError({ message: `${bid_strategy} needs bid_amount.` });
+  }
+  if (bid_strategy === "LOWEST_COST_WITH_MIN_ROAS" && bid_constraints == null) {
+    throw new MetaApiError({
+      message: "LOWEST_COST_WITH_MIN_ROAS needs roas_average_floor.",
+    });
+  }
 }
 
 /**
- * Turn the ROAS ratio into Meta's bid_constraints and catch bid settings Meta
- * always rejects. Updates may omit the amount, since the ad set may already have
- * one.
+ * Catch settings Meta always rejects, and merge the Advantage+ audience flag into
+ * targeting without dropping other targeting_automation keys.
  */
-function bidConstraints(
-  args: { bid_strategy?: string; bid_amount?: number; roas_average_floor?: number },
-  isCreate: boolean,
-): Record<string, unknown> {
-  const { bid_strategy, bid_amount, roas_average_floor } = args;
-  const needsAmount =
-    bid_strategy === "COST_CAP" || bid_strategy === "LOWEST_COST_WITH_BID_CAP";
-  if (isCreate && needsAmount && bid_amount === undefined) {
-    throw new MetaApiError({ message: `${bid_strategy} needs bid_amount.` });
+function checkAdSet(body: Body, advantageAudience: 0 | 1 | undefined): Body {
+  assertPromotedObject(body.promoted_object);
+  if (body.bid_strategy === "LOWEST_COST_WITH_MIN_ROAS" && body.bid_amount != null) {
+    throw new MetaApiError({
+      message: "LOWEST_COST_WITH_MIN_ROAS can't be combined with bid_amount.",
+    });
   }
-  if (bid_strategy === "LOWEST_COST_WITH_MIN_ROAS") {
-    if (isCreate && roas_average_floor === undefined) {
-      throw new MetaApiError({
-        message: "LOWEST_COST_WITH_MIN_ROAS needs roas_average_floor.",
-      });
-    }
-    if (bid_amount !== undefined) {
-      throw new MetaApiError({
-        message: "LOWEST_COST_WITH_MIN_ROAS can't be combined with bid_amount.",
-      });
-    }
+  if (advantageAudience === undefined) return body;
+
+  const { targeting } = body;
+  if (!targeting || typeof targeting !== "object") {
+    throw new MetaApiError({
+      message:
+        "advantage_audience needs `targeting` too, as an object: Meta replaces the whole targeting spec on update.",
+    });
   }
-  if (roas_average_floor === undefined) return {};
-  // Meta scales ROAS by 10,000.
+  const automation = asObject(asObject(targeting).targeting_automation);
   return {
-    bid_constraints: { roas_average_floor: Math.round(roas_average_floor * 10_000) },
+    ...body,
+    targeting: {
+      ...targeting,
+      targeting_automation: { ...automation, advantage_audience: advantageAudience },
+    },
   };
 }
 
@@ -277,8 +277,8 @@ Targeting: build it with build_targeting. Set advantage_audience to 1 or 0 expli
       idempotency_key: IDEMPOTENCY_KEY,
       extra: EXTRA,
     },
-    run(async (args) => {
-      const {
+    run(
+      ({
         account_id,
         advantage_audience,
         roas_average_floor,
@@ -286,25 +286,21 @@ Targeting: build it with build_targeting. Set advantage_audience to 1 or 0 expli
         idempotency_key,
         extra,
         ...fields
-      } = args;
-      const actId = normalizeActId(account_id);
-      assertPromotedObject(fields.promoted_object);
-      const body = withValidateOnly(
-        {
-          ...stripUndefined(fields),
-          ...bidConstraints(args, true),
-          targeting: withAdvantageAudience(fields.targeting, advantage_audience),
-          ...extra,
-        },
-        validate_only,
-      );
-      const res = await graphFetch<AdSetCreateResponse>(`${actId}/adsets`, {
-        method: "POST",
-        body,
-        idempotencyKey: idempotency_key,
-      });
-      return validate_only ? { validated: true } : { id: res.id, status: args.status };
-    }),
+      }) =>
+        createObject(
+          `${normalizeActId(account_id)}/adsets`,
+          { ...fields, bid_constraints: roasFloor(roas_average_floor) },
+          {
+            extra,
+            validate_only,
+            idempotency_key,
+            finish: (body) => {
+              assertBidComplete(body);
+              return checkAdSet(body, advantage_audience);
+            },
+          },
+        ),
+    ),
   );
 
   writeTool(
@@ -328,35 +324,27 @@ Changes to targeting, goal, bid or a large budget change can restart the learnin
       validate_only: VALIDATE_ONLY,
       extra: EXTRA,
     },
-    run(async (args) => {
-      const {
+    run(
+      async ({
         adset_id,
-        extra,
         advantage_audience,
         roas_average_floor,
         validate_only,
+        extra,
         ...fields
-      } = args;
-      if (advantage_audience !== undefined && !fields.targeting) {
-        throw new MetaApiError({
-          message:
-            "advantage_audience needs `targeting` too: Meta replaces the whole targeting spec on update.",
-        });
-      }
-      assertPromotedObject(fields.promoted_object);
-      const body = {
-        ...stripUndefined(fields),
-        ...bidConstraints(args, false),
-        ...(fields.targeting && {
-          targeting: withAdvantageAudience(fields.targeting, advantage_audience),
-        }),
-        ...extra,
-      };
-      return {
+      }) => ({
         adset_id,
-        ...(await updateObject(adset_id, body, { validateOnly: validate_only })),
-      };
-    }),
+        ...(await updateObject(
+          adset_id,
+          { ...fields, bid_constraints: roasFloor(roas_average_floor) },
+          {
+            extra,
+            validate_only,
+            finish: (body) => checkAdSet(body, advantage_audience),
+          },
+        )),
+      }),
+    ),
   );
 
   registerStatusTool(server, {

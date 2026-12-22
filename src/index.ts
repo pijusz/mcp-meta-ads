@@ -6,7 +6,7 @@ import { validateToken } from "@/services/meta-graph-api";
 import { log } from "@/utils/logger";
 import pkg from "../package.json";
 
-export const VERSION = pkg.version;
+const VERSION = pkg.version;
 
 if (process.argv.includes("--version") || process.argv.includes("-v")) {
   console.log(`mcp-meta-ads v${VERSION}`);

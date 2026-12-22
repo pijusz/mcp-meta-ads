@@ -117,7 +117,7 @@ export class MetaApiError extends Error {
   }
 }
 
-export function hintForError(code?: number, subcode?: number): string | undefined {
+function hintForError(code?: number, subcode?: number): string | undefined {
   if (code != null && subcode != null) {
     const key = `${code}:${subcode}`;
     if (HINTS[key]) return HINTS[key];

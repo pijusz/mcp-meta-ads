@@ -3,17 +3,17 @@ import { z } from "zod";
 import { graphFetch } from "@/services/meta-graph-api";
 import { normalizeActId } from "@/utils/account-id";
 import { MetaApiError } from "@/utils/errors";
-import { registerDeleteTool, updateObject } from "@/utils/mutations";
+import { createObject, registerDeleteTool, updateObject } from "@/utils/mutations";
 import { writeTool } from "@/utils/register-tool";
 import {
   ACCOUNT_ID,
+  asObject,
   EXTRA,
   IDEMPOTENCY_KEY,
   JSON_OBJECT,
   VALIDATE_ONLY,
-  withValidateOnly,
 } from "@/utils/schemas";
-import { run, stripUndefined } from "@/utils/tool-response";
+import { run } from "@/utils/tool-response";
 
 /** Creative assembly. Media upload lives in tools/media.ts. */
 
@@ -65,12 +65,6 @@ export const ADVANTAGE_FEATURES = [
 
 type Body = Record<string, unknown>;
 
-function asObject(value: unknown): Body {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Body)
-    : {};
-}
-
 function hasKey(value: unknown, keys: string[]): boolean {
   if (!value || typeof value !== "object") return false;
   return Object.entries(value).some(
@@ -83,7 +77,8 @@ function featuresOf(body: Body): Body {
 }
 
 /** Catch creative fields Meta has retired. Also used for inline creatives on ads. */
-export function assertCreativeSpec(body: Body): void {
+export function assertCreativeSpec(value: unknown): void {
+  const body = asObject(value);
   if (hasKey(body, ["instagram_actor_id"])) {
     throw new MetaApiError({
       message:
@@ -109,7 +104,7 @@ const SOURCES = [
 ];
 
 /** Apply the Advantage+ inputs to a creative body. Values already in the body win. */
-export function withAdvantage(
+function withAdvantage(
   body: Body,
   mode: "meta_defaults" | "opt_out_all" | undefined,
   overrides: Record<string, string | Body> | undefined,
@@ -153,44 +148,61 @@ export function withAdvantage(
   return out;
 }
 
-/** Validate and create a creative. Shared with create_dpa_creative. */
+/**
+ * Create a creative. Shared with create_dpa_creative; `check` runs on the merged
+ * body, before the Advantage+ inputs are applied.
+ */
 export async function postCreative(
-  accountId: string,
-  creative: Body,
-  opts: { validate_only?: boolean; idempotency_key?: string },
+  args: {
+    account_id: string;
+    advantage_plus?: "meta_defaults" | "opt_out_all";
+    creative_features?: Record<string, string | Body>;
+    extra?: Body;
+    validate_only?: boolean;
+    idempotency_key?: string;
+  },
+  fields: Body,
+  check: (body: Body) => void,
 ): Promise<Body> {
-  assertCreativeSpec(creative);
-  const body = { ...creative };
-  if (typeof body.url_tags === "string") {
-    body.url_tags = body.url_tags.replace(/^\?/, "");
-  }
-  const res = await graphFetch<{ id?: string }>(
-    `${normalizeActId(accountId)}/adcreatives`,
+  let features: Body = {};
+  const { id, validated } = await createObject(
+    `${normalizeActId(args.account_id)}/adcreatives`,
+    fields,
     {
-      method: "POST",
-      body: withValidateOnly(body, opts.validate_only),
-      idempotencyKey: opts.idempotency_key,
+      extra: args.extra,
+      validate_only: args.validate_only,
+      idempotency_key: args.idempotency_key,
+      finish: (merged) => {
+        check(merged);
+        const body = withAdvantage(merged, args.advantage_plus, args.creative_features);
+        assertCreativeSpec(body);
+        if (typeof body.url_tags === "string") {
+          body.url_tags = body.url_tags.replace(/^\?/, "");
+        }
+        features = featuresOf(body);
+        return body;
+      },
     },
   );
-  if (opts.validate_only) return { validated: true };
+  if (validated) return { validated };
 
-  const requested = Object.entries(featuresOf(body))
+  const requested = Object.entries(features)
     .filter(([, value]) => asObject(value).enroll_status === "OPT_IN")
     .map(([key]) => key);
-  if (!res.id || requested.length === 0) return { id: res.id };
+  if (!id || requested.length === 0) return { id };
 
   // Meta silently drops opt-ins the creative isn't eligible for.
-  const saved = await graphFetch<Body>(res.id, {
+  const saved = await graphFetch<Body>(id, {
     params: { fields: "degrees_of_freedom_spec" },
     timeout: 10_000,
     retries: 0,
   }).catch(() => undefined);
-  if (!saved) return { id: res.id };
+  if (!saved) return { id };
   const kept = featuresOf(saved);
   const dropped = requested.filter(
     (key) => asObject(kept[key]).enroll_status !== "OPT_IN",
   );
-  return { id: res.id, ...(dropped.length > 0 && { ineligible_features: dropped }) };
+  return { id, ...(dropped.length > 0 && { ineligible_features: dropped }) };
 }
 
 export function registerCreativeTools(server: McpServer): void {
@@ -282,22 +294,21 @@ From v27 Meta may show catalog products on eligible ads unless product_extension
     },
     run(async (args) => {
       const {
-        account_id,
-        advantage_plus,
-        creative_features,
-        validate_only,
-        idempotency_key,
-        extra,
+        account_id: _account,
+        advantage_plus: _mode,
+        creative_features: _features,
+        validate_only: _dryRun,
+        idempotency_key: _key,
+        extra: _extra,
         ...fields
       } = args;
-      const merged: Body = { ...stripUndefined(fields), ...extra };
-      if (!SOURCES.some((key) => merged[key])) {
-        throw new MetaApiError({
-          message: `A creative needs one of: ${SOURCES.join(", ")}. To reuse a creative, pass creative: { creative_id } to create_ad.`,
-        });
-      }
-      const body = withAdvantage(merged, advantage_plus, creative_features);
-      return await postCreative(account_id, body, { validate_only, idempotency_key });
+      return await postCreative(args, fields, (body) => {
+        if (!SOURCES.some((key) => body[key])) {
+          throw new MetaApiError({
+            message: `A creative needs one of: ${SOURCES.join(", ")}. To reuse a creative, pass creative: { creative_id } to create_ad.`,
+          });
+        }
+      });
     }),
   );
 
@@ -316,7 +327,7 @@ From v27 Meta may show catalog products on eligible ads unless product_extension
     run(async ({ creative_id, ...fields }) => {
       return {
         creative_id,
-        ...(await updateObject(creative_id, stripUndefined(fields))),
+        ...(await updateObject(creative_id, fields)),
       };
     }),
   );

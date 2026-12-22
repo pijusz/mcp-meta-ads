@@ -62,7 +62,7 @@ describe("query checks", () => {
     await expect(
       runInsights("act_1", {
         date_preset: "today",
-        time_range: { since: "a", until: "b" },
+        time_range: { since: "2026-04-01", until: "2026-04-30" },
       }),
     ).rejects.toThrow("not both");
     expect(sent).toHaveLength(0);

@@ -3,8 +3,51 @@ import type { ZodRawShape } from "zod";
 import { graphFetch } from "@/services/meta-graph-api";
 import { MetaApiError } from "@/utils/errors";
 import { writeTool } from "@/utils/register-tool";
-import { withValidateOnly } from "@/utils/schemas";
-import { assertHasFields, run } from "@/utils/tool-response";
+import { assertHasFields, run, stripUndefined } from "@/utils/tool-response";
+
+type Body = Record<string, unknown>;
+
+interface WriteOptions {
+  /** Fields the caller passed through `extra`. They win over the typed ones. */
+  extra?: Body;
+  validate_only?: boolean;
+  /**
+   * Checks and adjusts the merged body, `extra` included: throw on a mistake,
+   * return what to send. Fields from `extra` can have any shape.
+   */
+  finish?: (body: Body) => Body;
+}
+
+function buildBody(fields: Body, opts: WriteOptions): { body: Body; dryRun: boolean } {
+  const merged = { ...stripUndefined(fields), ...opts.extra };
+  const body = opts.finish ? opts.finish(merged) : merged;
+  if (opts.validate_only) {
+    const given = Array.isArray(body.execution_options) ? body.execution_options : [];
+    body.execution_options = [...new Set([...given, "validate_only"])];
+  }
+  // `extra` can ask for a dry run too, as an array or as JSON text.
+  const dryRun = JSON.stringify(body.execution_options ?? "").includes("validate_only");
+  return { body, dryRun };
+}
+
+/**
+ * Create an object with POST /{path}. Returns its ID and the status it was
+ * created with, or only `validated` for a dry run. graphFetch adds the
+ * idempotency key where Meta supports one, and never to a dry run.
+ */
+export async function createObject(
+  path: string,
+  fields: Body,
+  opts: WriteOptions & { idempotency_key?: string } = {},
+): Promise<{ id?: string; status?: unknown; validated?: true }> {
+  const { body, dryRun } = buildBody(fields, opts);
+  const res = await graphFetch<{ id?: string }>(path, {
+    method: "POST",
+    body,
+    idempotencyKey: opts.idempotency_key,
+  });
+  return dryRun ? { validated: true } : { id: res.id, status: body.status };
+}
 
 interface WriteResult {
   success?: boolean;
@@ -27,18 +70,20 @@ function assertSaved(res: WriteResult): void {
  */
 export async function updateObject(
   path: string,
-  body: Record<string, unknown>,
-  opts: { validateOnly?: boolean; accessToken?: string } = {},
+  fields: Body,
+  opts: WriteOptions & { accessToken?: string } = {},
 ): Promise<{ success: true; validated?: true }> {
-  assertHasFields(body);
+  const { body, dryRun } = buildBody(fields, opts);
+  const { execution_options: _, ...changes } = body;
+  assertHasFields(changes);
   const res = await graphFetch<WriteResult>(path, {
     method: "POST",
-    body: withValidateOnly(body, opts.validateOnly),
+    body,
     repeatable: true,
     accessToken: opts.accessToken,
   });
   assertSaved(res);
-  return opts.validateOnly ? { success: true, validated: true } : { success: true };
+  return dryRun ? { success: true, validated: true } : { success: true };
 }
 
 interface ObjectTool<Args extends ZodRawShape> {

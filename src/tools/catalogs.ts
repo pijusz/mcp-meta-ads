@@ -4,13 +4,14 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { graphFetch, graphPaginate } from "@/services/meta-graph-api";
 import { localFileSize } from "@/services/upload";
-import { ADVANTAGE_FIELDS, postCreative, withAdvantage } from "@/tools/creatives";
+import { ADVANTAGE_FIELDS, postCreative } from "@/tools/creatives";
 import { MetaApiError } from "@/utils/errors";
-import { registerDeleteTool } from "@/utils/mutations";
+import { createObject, registerDeleteTool } from "@/utils/mutations";
 import { OVERWRITE, readTool, writeTool } from "@/utils/register-tool";
 import {
   ACCOUNT_ID,
   AFTER,
+  asObject,
   assertExactlyOne,
   EXTRA,
   IDEMPOTENCY_KEY,
@@ -97,14 +98,14 @@ const SCHEDULE = z.looseObject({
   password: z.string().optional(),
 });
 
-type Schedule = z.infer<typeof SCHEDULE>;
-
-/** Interval-specific fields Meta requires. Exported for tests. */
-export function assertSchedule(schedule: Schedule | undefined): void {
-  if (!schedule) return;
+/** Interval-specific fields Meta requires. */
+function assertSchedule(value: unknown): void {
+  const schedule = asObject(value);
   const { interval } = schedule;
+  const needsHour =
+    interval === "DAILY" || interval === "WEEKLY" || interval === "MONTHLY";
   const missing = [
-    interval !== "HOURLY" && schedule.hour === undefined && "hour",
+    needsHour && schedule.hour == null && "hour",
     interval === "WEEKLY" && !schedule.day_of_week && "day_of_week",
     interval === "MONTHLY" && !schedule.day_of_month && "day_of_month",
   ].filter(Boolean);
@@ -227,13 +228,9 @@ export function registerCatalogTools(server: McpServer): void {
       ),
       extra: EXTRA,
     },
-    run(async ({ catalog_id, extra, ...fields }) => {
-      const res = await graphFetch<{ id: string }>(`${catalog_id}/product_sets`, {
-        method: "POST",
-        body: { ...stripUndefined(fields), ...extra },
-      });
-      return { id: res.id };
-    }),
+    run(({ catalog_id, extra, ...fields }) =>
+      createObject(`${catalog_id}/product_sets`, fields, { extra }),
+    ),
   );
 
   writeTool(
@@ -343,21 +340,23 @@ deletion_enabled defaults to true at Meta: on each fetch, items of this feed tha
       feed_type: z.string().optional().describe("E.g. PRODUCTS, HOTEL, VEHICLES."),
       extra: EXTRA,
     },
-    run(async ({ catalog_id, extra, ...fields }) => {
-      assertSchedule(fields.schedule);
-      assertSchedule(fields.update_schedule);
-      if (
-        fields.ingestion_source_type === "SUPPLEMENTARY_FEED" &&
-        !fields.primary_feed_ids?.length
-      ) {
-        throw new MetaApiError({ message: "SUPPLEMENTARY_FEED needs primary_feed_ids." });
-      }
-      const res = await graphFetch<{ id: string }>(`${catalog_id}/product_feeds`, {
-        method: "POST",
-        body: { ...stripUndefined(fields), ...extra },
-      });
-      return { id: res.id };
-    }),
+    run(({ catalog_id, extra, ...fields }) =>
+      createObject(`${catalog_id}/product_feeds`, fields, {
+        extra,
+        finish: (body) => {
+          assertSchedule(body.schedule);
+          assertSchedule(body.update_schedule);
+          const primary = body.primary_feed_ids;
+          const noPrimary = Array.isArray(primary) ? primary.length === 0 : !primary;
+          if (body.ingestion_source_type === "SUPPLEMENTARY_FEED" && noPrimary) {
+            throw new MetaApiError({
+              message: "SUPPLEMENTARY_FEED needs primary_feed_ids.",
+            });
+          }
+          return body;
+        },
+      }),
+    ),
   );
 
   writeTool(
@@ -452,28 +451,26 @@ The ad set needs promoted_object { product_set_id, custom_event_type: 'PURCHASE'
       idempotency_key: IDEMPOTENCY_KEY,
       extra: EXTRA,
     },
-    run(async (args) => {
-      const body = withAdvantage(
-        { ...dpaCreativeBody(args), ...args.extra },
-        args.advantage_plus,
-        args.creative_features,
-      );
-      const res = await postCreative(args.account_id, body, args);
-      return { ...res, product_set_id: args.product_set_id };
-    }),
+    run(async (args) => ({
+      ...(await postCreative(args, dpaCreativeBody(args), assertPlainLink)),
+      product_set_id: args.product_set_id,
+    })),
   );
 }
 
-/** Exported for tests. */
-export function dpaCreativeBody(
-  input: z.infer<z.ZodObject<typeof DPA_FIELDS>>,
-): Record<string, unknown> {
-  if (/\{\{|%7B%7B/i.test(input.link)) {
+function assertPlainLink(body: Record<string, unknown>): void {
+  const { link } = asObject(asObject(body.object_story_spec).template_data);
+  if (typeof link === "string" && /\{\{|%7B%7B/i.test(link)) {
     throw new MetaApiError({
       message:
         "link can't contain {{product...}} tokens: Meta uses each product's catalog link. Put token URLs in template_url_spec.web.url.",
     });
   }
+}
+
+function dpaCreativeBody(
+  input: z.infer<z.ZodObject<typeof DPA_FIELDS>>,
+): Record<string, unknown> {
   return stripUndefined({
     name: input.name,
     product_set_id: input.product_set_id,

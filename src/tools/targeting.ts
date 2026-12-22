@@ -652,8 +652,8 @@ function assembleFlexibleSpec(
   return [...groups.values()];
 }
 
-/** Pure spec assembly; run targetingProblems first. Exported for unit testing. */
-export function assembleTargeting(input: BuildTargetingInput): Record<string, unknown> {
+/** Pure spec assembly; run targetingProblems first. */
+function assembleTargeting(input: BuildTargetingInput): Record<string, unknown> {
   const spec: Record<string, unknown> = {};
 
   const geo = assembleGeo(input);
@@ -848,8 +848,8 @@ function placementProblems(input: BuildTargetingInput): string[] {
   return out;
 }
 
-/** Combinations Meta rejects, reported together. Exported for unit testing. */
-export function targetingProblems(input: BuildTargetingInput): string[] {
+/** Combinations Meta rejects, reported together. */
+function targetingProblems(input: BuildTargetingInput): string[] {
   const out = [
     ...geoProblems(input),
     ...geoProblems(input.exclude_geo ?? {}),

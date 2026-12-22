@@ -81,7 +81,7 @@ BLOCKED_V6.addSubnet("2001::", 23, "ipv6");
 BLOCKED_V6.addSubnet("2001:db8::", 32, "ipv6");
 BLOCKED_V6.addSubnet("2002::", 16, "ipv6");
 
-export function isPublicAddress(address: string): boolean {
+function isPublicAddress(address: string): boolean {
   const family = isIP(address);
   if (family === 4) return !BLOCKED_V4.check(address, "ipv4");
   if (family === 6) {

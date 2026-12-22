@@ -49,7 +49,7 @@ describe("lead forms", () => {
     const res = await callTool("create_lead_form", {
       ...FORM,
       questions: [{ type: "CUSTOM" }, { type: "FAX" }],
-      locale: "LT_LT",
+      extra: { locale: "LT_LT" },
     });
     expect(res.isError).toBe(true);
     expect(res.sent).toHaveLength(0);

@@ -9,7 +9,7 @@ import {
 import { MetaApiError } from "@/utils/errors";
 import { updateObject } from "@/utils/mutations";
 import { readTool, writeTool } from "@/utils/register-tool";
-import { AFTER, assertExactlyOne, EXTRA, NUMERIC_ID } from "@/utils/schemas";
+import { AFTER, asObject, assertExactlyOne, EXTRA, NUMERIC_ID } from "@/utils/schemas";
 import { run, stripUndefined } from "@/utils/tool-response";
 
 /**
@@ -86,37 +86,29 @@ const OPTIONAL_PAGE_ID = NUMERIC_ID.optional().describe(
   "Page that owns the form; pass it to use that Page's token.",
 );
 
-interface LeadFormInput {
-  questions: Array<{ type: string; label?: string }>;
-  locale?: string;
-  thank_you_page?: {
-    button_type: string;
-    website_url?: string;
-    business_phone_number?: string;
-  };
-}
-
-/** Mistakes that are clear before calling Meta. */
-function leadFormProblems(input: LeadFormInput): string[] {
+/** Mistakes that are clear before calling Meta. Fields from `extra` can have any shape. */
+function leadFormProblems(form: Record<string, unknown>): string[] {
   const out: string[] = [];
-  input.questions.forEach((q, i) => {
-    if (!QUESTION_TYPES.has(q.type)) {
+  const questions = Array.isArray(form.questions) ? form.questions : [];
+  questions.map(asObject).forEach(({ type, label }, i) => {
+    if (typeof type === "string" && !QUESTION_TYPES.has(type)) {
       out.push(
-        `questions[${i}].type "${q.type}" is unknown. Valid: ${[...QUESTION_TYPES].join(", ")}.`,
+        `questions[${i}].type "${type}" is unknown. Valid: ${[...QUESTION_TYPES].join(", ")}.`,
       );
     }
-    if (q.type === "CUSTOM" && !q.label) out.push(`questions[${i}] needs a label.`);
+    if (type === "CUSTOM" && !label) out.push(`questions[${i}] needs a label.`);
   });
-  if (input.locale && !FORM_LOCALES.has(input.locale)) {
+  const { locale } = form;
+  if (typeof locale === "string" && !FORM_LOCALES.has(locale)) {
     out.push(
-      `locale "${input.locale}" isn't supported. Valid: ${[...FORM_LOCALES].join(", ")}.`,
+      `locale "${locale}" isn't supported. Valid: ${[...FORM_LOCALES].join(", ")}.`,
     );
   }
-  const thanks = input.thank_you_page;
-  if (thanks?.button_type === "VIEW_WEBSITE" && !thanks.website_url) {
+  const thanks = asObject(form.thank_you_page);
+  if (thanks.button_type === "VIEW_WEBSITE" && !thanks.website_url) {
     out.push("thank_you_page.button_type VIEW_WEBSITE needs website_url.");
   }
-  if (thanks?.button_type === "CALL_BUSINESS" && !thanks.business_phone_number) {
+  if (thanks.button_type === "CALL_BUSINESS" && !thanks.business_phone_number) {
     out.push("thank_you_page.button_type CALL_BUSINESS needs business_phone_number.");
   }
   return out;
@@ -250,7 +242,8 @@ Use the returned id in an ad creative as call_to_action.value.lead_gen_form_id.`
         "Any other leadgen_forms field, merged into the request body, e.g. custom_disclaimer, phone_otp_verification_type.",
       ),
     },
-    run(async ({ page_id, extra, ...form }) => {
+    run(async ({ page_id, extra, ...fields }) => {
+      const form = { ...stripUndefined(fields), ...extra };
       const problems = leadFormProblems(form);
       if (problems.length > 0) {
         throw new MetaApiError({ message: `Invalid lead form: ${problems.join(" ")}` });
@@ -258,7 +251,7 @@ Use the returned id in an ad creative as call_to_action.value.lead_gen_form_id.`
       const accessToken = await getPageAccessToken(page_id);
       const res = await graphFetch<{ id: string }>(`${page_id}/leadgen_forms`, {
         method: "POST",
-        body: { ...stripUndefined(form), ...extra },
+        body: form,
         accessToken,
       });
       return { form_id: res.id, name: form.name };

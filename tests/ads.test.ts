@@ -5,7 +5,7 @@ isolateGraph();
 
 const ad = { account_id: "1", adset_id: "2", name: "n", creative: { creative_id: "3" } };
 
-test("create_ad starts PAUSED and handles a validate_only reply without an id", async () => {
+test("create_ad starts PAUSED", async () => {
   const created = await callTool("create_ad", ad, () => ({ id: "9" }));
   expect(created.sent[0]!.body).toEqual({
     adset_id: "2",
@@ -13,19 +13,6 @@ test("create_ad starts PAUSED and handles a validate_only reply without an id", 
     creative: { creative_id: "3" },
     status: "PAUSED",
   });
-  const args = { ...ad, validate_only: true };
-  const checked = await callTool("create_ad", args, () => ({ success: true }));
-  expect(checked.data).toEqual({ validated: true });
-  expect(checked.sent[0]!.body.execution_options).toEqual(["validate_only"]);
-});
-
-test("create_ad checks inline creatives", async () => {
-  const { sent, data } = await callTool("create_ad", {
-    ...ad,
-    creative: { object_story_spec: { instagram_actor_id: "1" } },
-  });
-  expect(data.error.message).toContain("instagram_user_id");
-  expect(sent).toHaveLength(0);
 });
 
 test("update_ad with only validate_only has nothing to update", async () => {

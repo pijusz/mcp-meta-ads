@@ -1,7 +1,11 @@
+import { z } from "zod";
 import { getEnv } from "@/config/env";
 import { graphFetch, graphPaginate, sleep } from "@/services/meta-graph-api";
 import { MetaApiError } from "@/utils/errors";
 import { log } from "@/utils/logger";
+import { AFTER, JSON_OBJECT } from "@/utils/schemas";
+import { redactTokens } from "@/utils/tool-response";
+import { rowsToTsv } from "@/utils/tsv";
 
 /**
  * Insights runner with auto-async fallback.
@@ -16,36 +20,10 @@ import { log } from "@/utils/logger";
  * `META_ADS_INSIGHTS_ASYNC_POLL_MS` from env.
  */
 
-export type InsightsLevel = "account" | "campaign" | "adset" | "ad";
-
-export interface InsightsTimeRange {
-  since: string; // YYYY-MM-DD
-  until: string;
-}
-
-export interface InsightsQuery {
-  level?: InsightsLevel;
-  fields?: string[];
-  breakdowns?: string[];
-  action_breakdowns?: string[];
-  time_range?: InsightsTimeRange;
-  date_preset?: string;
-  time_increment?: string | number;
-  /** Omitted by default, so each ad set's own attribution setting applies. */
-  action_attribution_windows?: string[];
-  filtering?: Array<Record<string, unknown>>;
-  /** Maximum rows to return. */
-  limit?: number;
-  /** `next_cursor` from an earlier sync call. */
-  after?: string;
-  /** Drop `omni_*` action rows that repeat a more specific row exactly. */
-  compact?: boolean;
-}
-
-export const DEFAULT_ROW_LIMIT = 500;
+const DEFAULT_ROW_LIMIT = 500;
 const PAGE_SIZE = 500;
 
-export const DATE_PRESETS = [
+const DATE_PRESETS = [
   "today",
   "yesterday",
   "last_3d",
@@ -68,6 +46,94 @@ export const DATE_PRESETS = [
   "data_maximum",
 ] as const;
 
+const DATE = z
+  .string("Must be a YYYY-MM-DD date.")
+  .regex(/^\d{4}-\d\d-\d\d$/, "Must be a YYYY-MM-DD date.")
+  .describe("YYYY-MM-DD");
+
+/** Everything an insights query accepts. The tool publishes it as its input schema. */
+export const INSIGHTS_QUERY = {
+  level: z
+    .enum(["account", "campaign", "adset", "ad"])
+    .optional()
+    .describe("Aggregation level. Default: campaign."),
+  fields: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Insights fields. Default: impressions, clicks, spend, actions. Common adds: cpc, ctr, cpm, reach, frequency, video_p25_watched_actions, conversions.",
+    ),
+  breakdowns: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Row breakdowns (e.g. age, gender, publisher_platform, country). Some combinations are incompatible — the server auto-fixes the common ones.",
+    ),
+  action_breakdowns: z
+    .array(z.string())
+    .optional()
+    .describe("How to split the actions array (e.g. action_type, action_destination)."),
+  time_range: z
+    .strictObject({ since: DATE, until: DATE })
+    .optional()
+    .describe("Explicit date range. Mutually exclusive with date_preset."),
+  date_preset: z
+    .enum(DATE_PRESETS)
+    .optional()
+    .describe("Not together with time_range. Meta defaults to last_30d."),
+  time_increment: z
+    .union([
+      z
+        .string()
+        .regex(
+          /^(monthly|all_days|[1-9]\d*)$/,
+          "Must be a number of days, 'monthly' or 'all_days'.",
+        ),
+      z.number().int().min(1),
+    ])
+    .optional()
+    .describe(
+      "Bucket size. Number = days (e.g. 1 = daily). Strings: 'monthly', 'all_days'.",
+    ),
+  // Omitted by default, so each ad set's own attribution setting applies.
+  action_attribution_windows: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Adds a column per window: 1d_click, 7d_click, 28d_click, 1d_view, 1d_ev, incrementality.",
+    ),
+  filtering: z
+    .array(JSON_OBJECT)
+    .optional()
+    .describe(
+      "Server-side row filters, e.g. [{field:'campaign.name', operator:'CONTAIN', value:'Brand'}]",
+    ),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(5000)
+    .optional()
+    .describe("Maximum rows. Default 500; next_cursor is returned when more exist."),
+  after: AFTER,
+  compact: z
+    .boolean()
+    .optional()
+    .describe("Drop omni_* actions that exactly repeat another row. Loses no numbers."),
+};
+
+const QUERY_SCHEMA = z.strictObject(INSIGHTS_QUERY);
+type InsightsQuery = z.infer<typeof QUERY_SCHEMA>;
+
+function parseQuery(input: Record<string, unknown>): InsightsQuery {
+  const parsed = QUERY_SCHEMA.safeParse(input);
+  if (parsed.success) return parsed.data;
+  const problems = parsed.error.issues.map(({ path, message }) =>
+    path.length > 0 ? `${path.join(".")}: ${message}` : message,
+  );
+  throw new MetaApiError({ message: `Invalid insights query. ${problems.join("; ")}` });
+}
+
 export interface InsightsResult {
   data: InsightsRow[];
   mode: "sync" | "async";
@@ -78,7 +144,7 @@ export interface InsightsResult {
   notes: string[];
 }
 
-export type InsightsRow = Record<string, unknown>;
+type InsightsRow = Record<string, unknown>;
 
 /**
  * Fields the LLM should never have to specify but Meta requires us to send.
@@ -97,9 +163,9 @@ const OPT_IN_BREAKDOWNS = [
 
 /**
  * Reject queries Meta answers with nothing, and repair common breakdown
- * mistakes. Every repair is reported in `notes`. Exported for testing.
+ * mistakes. Every repair is reported in `notes`.
  */
-export function prepareQuery(raw: InsightsQuery): {
+function prepareQuery(raw: InsightsQuery): {
   query: InsightsQuery;
   notes: string[];
 } {
@@ -155,9 +221,9 @@ function sameExceptType(a: ActionRow, b: ActionRow): boolean {
 /**
  * Drop an `omni_X` entry only when an X entry carries exactly the same numbers.
  * `offsite_conversion.*` always stays: it's the only place pixel events and
- * custom conversions are reported individually. Exported for testing.
+ * custom conversions are reported individually.
  */
-export function compactRows(rows: InsightsRow[]): InsightsRow[] {
+function compactRows(rows: InsightsRow[]): InsightsRow[] {
   const compactList = (list: ActionRow[]) =>
     list.filter((entry) => {
       if (!entry.action_type.startsWith("omni_")) return true;
@@ -200,17 +266,13 @@ function serializeQuery(
     params.action_attribution_windows = JSON.stringify(query.action_attribution_windows);
   }
   if (query.filtering?.length) params.filtering = JSON.stringify(query.filtering);
-  // Note: `use_unified_attribution_setting` and `action_report_time` are
-  // intentionally NOT exposed on InsightsQuery — Meta ignores them as of
-  // 2025-06-10. If callers ever start passing them in via raw input, we
-  // strip them by simply not having a field to write them to.
   return params;
 }
 
 /** Documented "too much data" / "timed out, use async" errors. */
 const TOO_LARGE = new Set([1487534, 1504018, 1504038]);
 
-export function shouldFallbackToAsync(err: unknown): boolean {
+function shouldFallbackToAsync(err: unknown): boolean {
   if (!(err instanceof MetaApiError)) return false;
   if (err.subcode !== undefined && TOO_LARGE.has(err.subcode)) return true;
   // Older wordings, in case Meta changes subcodes again.
@@ -243,12 +305,15 @@ async function readRows(
   }
 }
 
-/** Run insights, falling back to an async report when Meta requires it. */
+/**
+ * Run insights, falling back to an async report when Meta requires it. `input` is
+ * checked against INSIGHTS_QUERY; anything unknown or invalid throws, naming it.
+ */
 export async function runInsights(
   actId: string,
-  rawQuery: InsightsQuery,
+  input: Record<string, unknown>,
 ): Promise<InsightsResult> {
-  const { query, notes } = prepareQuery(rawQuery);
+  const { query, notes } = prepareQuery(parseQuery(input));
   const params = serializeQuery(query);
   const limit = query.limit ?? DEFAULT_ROW_LIMIT;
 
@@ -319,6 +384,18 @@ export async function getInsightsResults(
     report_run_id: reportRunId,
     notes: [],
   };
+}
+
+/** Rows as TSV under `#` comments with the mode, the next cursor and any notes. */
+export function insightsToText({ data, ...meta }: InsightsResult): string {
+  const header = [
+    `# mode=${meta.mode}`,
+    `rows=${data.length}`,
+    meta.report_run_id && `report_run_id=${meta.report_run_id}`,
+    meta.next_cursor && `MORE ROWS AVAILABLE next_cursor=${meta.next_cursor}`,
+  ].filter(Boolean);
+  const lines = [header.join(" "), ...meta.notes.map((n) => `# note: ${n}`)];
+  return redactTokens(`${lines.join("\n")}\n${rowsToTsv(data)}`);
 }
 
 interface AsyncJobStatus {

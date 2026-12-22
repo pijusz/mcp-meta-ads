@@ -85,7 +85,7 @@ const APP_DATA = z.strictObject({
 });
 
 /** Strict, so a misspelled or unsupported key errors instead of being dropped. */
-export const EVENT = z.strictObject({
+const EVENT = z.strictObject({
   event_name: z
     .string()
     .min(1)

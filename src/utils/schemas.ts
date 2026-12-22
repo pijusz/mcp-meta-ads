@@ -114,11 +114,16 @@ export const PROMOTED_OBJECT = z.looseObject({
   whatsapp_phone_number: z.string().optional(),
 });
 
-type PromotedObject = z.infer<typeof PROMOTED_OBJECT>;
+/** The value if it's a plain object, else {}. For fields that `extra` may set to anything. */
+export function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
 
 /** Checks Meta documents for promoted_object, so mistakes fail with a clear message. */
-export function assertPromotedObject(po: PromotedObject | undefined): void {
-  if (!po) return;
+export function assertPromotedObject(value: unknown): void {
+  const po = asObject(value);
   if (po.custom_event_str && po.custom_event_type !== "OTHER") {
     throw new MetaApiError({
       message:
@@ -142,17 +147,4 @@ export function assertExactlyOne(args: Record<string, unknown>, ...keys: string[
   if (given.length !== 1) {
     throw new MetaApiError({ message: `Pass exactly one of ${keys.join(" / ")}.` });
   }
-}
-
-/** Add validate_only without dropping execution_options the caller passed in `extra`. */
-export function withValidateOnly(
-  body: Record<string, unknown>,
-  validateOnly: boolean | undefined,
-): Record<string, unknown> {
-  if (!validateOnly) return body;
-  const existing = Array.isArray(body.execution_options) ? body.execution_options : [];
-  return {
-    ...body,
-    execution_options: [...new Set([...existing, "validate_only"])],
-  };
 }

@@ -182,10 +182,10 @@ meta-ads://biz_<id>/assets                           # BM assets (ad accounts, p
 
 All list/insights resources accept:
 - `?cursor=<after_cursor>` — next-page cursor (returned by previous read as `next_cursor`).
-- `?limit=<n>` — page size override (caps at `100`).
+- `?limit=<n>` — page size override. For insights it is the maximum number of rows (default 500, max 5000).
 - `?fields=<comma_separated>` — override default field selection.
 
-Insights additionally accepts the full Meta query surface: `level`, `date_preset` OR (`time_range.since`, `time_range.until`), `time_increment`, `breakdowns`, `action_breakdowns`, `action_attribution_windows`, `use_unified_attribution_setting`, `filtering`.
+Insights additionally accepts the full Meta query surface: `level`, `date_preset` OR (`time_range.since`, `time_range.until`), `time_increment`, `breakdowns`, `action_breakdowns`, `action_attribution_windows`, `filtering`, `after` (same as `cursor`), `compact`. `since` / `until` work as short names. Unknown parameters and invalid values are rejected, so a typo can't return numbers for a different question.
 
 ### 5.3 Per-resource response shape
 
@@ -263,7 +263,7 @@ Every mutation tool description starts with **⚠️ WRITE OPERATION** (parity w
 
 The resource path covers most reads. For very complex queries it's awkward to encode in a URI, so there's a tool wrapper:
 
-- `run_insights(act_id, { level, fields, breakdowns?, action_breakdowns?, time_range OR date_preset, time_increment?, action_attribution_windows?, filtering?, use_unified_attribution_setting?, limit? })`
+- `run_insights(act_id, { level, fields, breakdowns?, action_breakdowns?, time_range OR date_preset, time_increment?, action_attribution_windows?, filtering?, limit?, after?, compact? })`
   - Returns TSV by default.
   - If Meta returns "this query must be async" (or estimated rows × cols > heuristic threshold), the server transparently POSTs an async report job, polls (exponential backoff up to `META_ADS_INSIGHTS_ASYNC_POLL_MS`), and returns the final dataset.
   - If the poll exceeds `META_ADS_INSIGHTS_ASYNC_TIMEOUT_MS`, returns the `report_run_id` so the caller can resume with `get_insights_job(report_run_id)`.
@@ -356,7 +356,7 @@ Per Meta's [customer file spec](https://developers.facebook.com/docs/marketing-a
 | `gender` | `m` or `f` |
 | `madid` (mobile ad id) | lowercase, sent **unhashed** |
 
-All hashing happens in `services/pii.ts`. **No raw PII is logged.** Debug logs explicitly redact PII fields. Unit tests verify the normalization matches Meta's worked examples.
+All hashing happens in `services/pii.ts`; customer lists go through `services/audience-upload.ts`, which sends only hashed data. **No raw PII is logged.** Debug logs explicitly redact PII fields. Unit tests verify the normalization matches Meta's worked examples.
 
 ---
 

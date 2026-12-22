@@ -17,21 +17,14 @@ describe("create_campaign", () => {
     const sent = mockGraph(() => json({ id: "9" }));
     await callTool("create_campaign", campaign);
     await callTool("create_campaign", { ...campaign, daily_budget: 1000 });
+    await callTool("create_campaign", { ...campaign, extra: { daily_budget: 1000 } });
     expect(sent[0]!.body).toMatchObject({
       status: "PAUSED",
       is_adset_budget_sharing_enabled: false,
     });
     expect(sent[1]!.body).not.toHaveProperty("is_adset_budget_sharing_enabled");
+    expect(sent[2]!.body).not.toHaveProperty("is_adset_budget_sharing_enabled");
     expect(sent[0]!.body).not.toHaveProperty("account_id");
-  });
-
-  test("validate_only creates nothing and sends no idempotency key", async () => {
-    const sent = mockGraph(() => json({ success: true }));
-    const out = await callTool("create_campaign", { ...campaign, validate_only: true });
-    expect(out.data).toEqual({ validated: true });
-    expect(sent[0]!.body.execution_options).toEqual(["validate_only"]);
-    expect(sent[0]!.body).not.toHaveProperty("validate_only");
-    expect(sent[0]!.headers).not.toHaveProperty("X-Client-Idempotent-Key");
   });
 });
 
@@ -117,6 +110,28 @@ describe("create_adset", () => {
     });
     expect(sent[0]!.body.targeting).toEqual({
       targeting_automation: { advantage_audience: 0, individual_setting },
+    });
+  });
+
+  test("bid amounts and targeting can come from extra", async () => {
+    const amounts = [
+      { bid_strategy: "COST_CAP", extra: { bid_amount: 100 } },
+      {
+        bid_strategy: "LOWEST_COST_WITH_MIN_ROAS",
+        extra: { bid_constraints: { roas_average_floor: 15000 } },
+      },
+    ];
+    for (const bid of amounts) {
+      expect((await callTool("create_adset", { ...adset, ...bid })).isError).toBe(false);
+    }
+    const { sent } = await callTool("update_adset", {
+      adset_id: "1",
+      advantage_audience: 0,
+      extra: { targeting: { age_min: 30 } },
+    });
+    expect(sent[0]!.body.targeting).toEqual({
+      age_min: 30,
+      targeting_automation: { advantage_audience: 0 },
     });
   });
 

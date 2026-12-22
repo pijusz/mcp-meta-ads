@@ -1,31 +1,18 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
-  DATE_PRESETS,
   getInsightsJobStatus,
   getInsightsResults,
+  INSIGHTS_QUERY,
   type InsightsResult,
+  insightsToText,
   runInsights,
 } from "@/services/insights";
 import { normalizeActId } from "@/utils/account-id";
 import { readTool } from "@/utils/register-tool";
-import { ACCOUNT_ID, AFTER, JSON_OBJECT } from "@/utils/schemas";
+import { ACCOUNT_ID } from "@/utils/schemas";
 import { fail, ok, run } from "@/utils/tool-response";
-import { rowsToTsv } from "@/utils/tsv";
 
-const LEVEL = z.enum(["account", "campaign", "adset", "ad"]);
-
-const LIMIT = z
-  .number()
-  .int()
-  .min(1)
-  .max(5000)
-  .optional()
-  .describe("Maximum rows. Default 500; next_cursor is returned when more exist.");
-const COMPACT = z
-  .boolean()
-  .optional()
-  .describe("Drop omni_* actions that exactly repeat another row. Loses no numbers.");
 const FORMAT = z.enum(["tsv", "json"]).default("tsv");
 
 const DESCRIPTION = `Get ads performance insights for an account. Large queries switch to an async report automatically.
@@ -38,18 +25,11 @@ const DESCRIPTION = `Get ads performance insights for an account. Large queries 
 - History: 37 months for totals; 13 months for reach or unique metrics with breakdowns.`;
 
 function render(result: InsightsResult, format: "tsv" | "json") {
-  const { data, ...meta } = result;
-  if (format === "json") return ok({ ...meta, data });
-  const header = [
-    `# mode=${meta.mode}`,
-    `rows=${data.length}`,
-    meta.report_run_id && `report_run_id=${meta.report_run_id}`,
-    meta.next_cursor && `MORE ROWS AVAILABLE next_cursor=${meta.next_cursor}`,
-  ].filter(Boolean);
-  const lines = [header.join(" "), ...meta.notes.map((n) => `# note: ${n}`)];
-  return {
-    content: [{ type: "text" as const, text: `${lines.join("\n")}\n${rowsToTsv(data)}` }],
-  };
+  if (format === "json") {
+    const { data, ...meta } = result;
+    return ok({ ...meta, data });
+  }
+  return { content: [{ type: "text" as const, text: insightsToText(result) }] };
 }
 
 export function registerInsightsTools(server: McpServer): void {
@@ -59,57 +39,7 @@ export function registerInsightsTools(server: McpServer): void {
     DESCRIPTION,
     {
       account_id: ACCOUNT_ID,
-      level: LEVEL.optional().describe("Aggregation level. Default: campaign."),
-      fields: z
-        .array(z.string())
-        .optional()
-        .describe(
-          "Insights fields. Default: impressions, clicks, spend, actions. Common adds: cpc, ctr, cpm, reach, frequency, video_p25_watched_actions, conversions.",
-        ),
-      breakdowns: z
-        .array(z.string())
-        .optional()
-        .describe(
-          "Row breakdowns (e.g. age, gender, publisher_platform, country). Some combinations are incompatible — the server auto-fixes the common ones.",
-        ),
-      action_breakdowns: z
-        .array(z.string())
-        .optional()
-        .describe(
-          "How to split the actions array (e.g. action_type, action_destination).",
-        ),
-      time_range: z
-        .object({
-          since: z.string().describe("YYYY-MM-DD"),
-          until: z.string().describe("YYYY-MM-DD"),
-        })
-        .optional()
-        .describe("Explicit date range. Mutually exclusive with date_preset."),
-      date_preset: z
-        .enum(DATE_PRESETS)
-        .optional()
-        .describe("Not together with time_range. Meta defaults to last_30d."),
-      time_increment: z
-        .union([z.string(), z.number()])
-        .optional()
-        .describe(
-          "Bucket size. Number = days (e.g. 1 = daily). Strings: 'monthly', 'all_days'.",
-        ),
-      action_attribution_windows: z
-        .array(z.string())
-        .optional()
-        .describe(
-          "Adds a column per window: 1d_click, 7d_click, 28d_click, 1d_view, 1d_ev, incrementality.",
-        ),
-      filtering: z
-        .array(JSON_OBJECT)
-        .optional()
-        .describe(
-          "Server-side row filters, e.g. [{field:'campaign.name', operator:'CONTAIN', value:'Brand'}]",
-        ),
-      limit: LIMIT,
-      after: AFTER,
-      compact: COMPACT,
+      ...INSIGHTS_QUERY,
       format: FORMAT,
     },
     async ({ account_id, format, ...query }) => {
@@ -127,9 +57,9 @@ export function registerInsightsTools(server: McpServer): void {
     "Read the rows of a finished async insights report. Reports stay available for 30 days.",
     {
       report_run_id: z.string(),
-      limit: LIMIT,
-      after: AFTER,
-      compact: COMPACT,
+      limit: INSIGHTS_QUERY.limit,
+      after: INSIGHTS_QUERY.after,
+      compact: INSIGHTS_QUERY.compact,
       format: FORMAT,
     },
     async ({ report_run_id, format, ...opts }) => {

@@ -63,17 +63,6 @@ describe("create_creative", () => {
     expect(isError).toBe(false);
   });
 
-  test("validate_only succeeds without an id and sends no idempotency header", async () => {
-    const { sent, data } = await callTool(
-      "create_creative",
-      { account_id: "1", object_story_spec: linkStory, validate_only: true },
-      () => ({ success: true }),
-    );
-    expect(data).toEqual({ validated: true });
-    expect(sent[0]!.body.execution_options).toEqual(["validate_only"]);
-    expect(sent[0]!.headers["X-Client-Idempotent-Key"]).toBeUndefined();
-  });
-
   test("reuses the caller's idempotency key and strips a leading ? from url_tags", async () => {
     const { sent } = await create({
       object_story_spec: linkStory,

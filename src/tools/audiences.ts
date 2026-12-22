@@ -1,22 +1,30 @@
 import { readFile } from "node:fs/promises";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import {
+  AudienceUploadError,
+  BATCH_ROWS,
+  type Intent,
+  preparePeople,
+  uploadPeople,
+} from "@/services/audience-upload";
 import { parseCsv } from "@/services/csv";
 import { graphFetch } from "@/services/meta-graph-api";
-import { type Cell, type PreparedRows, prepareRows } from "@/services/pii";
+import type { Cell } from "@/services/pii";
 import { localFileSize } from "@/services/upload";
 import { normalizeActId } from "@/utils/account-id";
-import { MetaApiError } from "@/utils/errors";
+import { errorPayload, MetaApiError } from "@/utils/errors";
 import { registerDeleteTool, updateObject } from "@/utils/mutations";
 import { WRITE, writeTool } from "@/utils/register-tool";
 import { ACCOUNT_ID, EXTRA, JSON_OBJECT } from "@/utils/schemas";
-import { run, stripUndefined } from "@/utils/tool-response";
+import { fail, ok, run, stripUndefined } from "@/utils/tool-response";
 
 /**
  * Custom audience mutation tools.
  *
  * PII flow (decision #9 in docs/SPEC.md): callers pass raw values; the server
- * normalizes + SHA256-hashes per Meta spec via services/pii.ts before sending.
+ * normalizes + SHA256-hashes per Meta spec before sending
+ * (services/audience-upload.ts).
  * Raw PII never leaves the server process and is never logged.
  */
 
@@ -71,7 +79,6 @@ const AUDIENCE_LABELS = z
   .optional()
   .describe("What these people are to you, e.g. ['GENERAL_CUSTOMERS'].");
 
-const MAX_ROWS = 10_000;
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 /** Keeps one call inside the usual MCP client timeout. */
 const MAX_FILE_ROWS = 200_000;
@@ -103,13 +110,7 @@ const USER_INPUT = {
   estimated_num_total: z.number().int().min(0).optional(),
 };
 
-type UserInput = Omit<z.infer<z.ZodObject<typeof USER_INPUT>>, "audience_id">;
-
-interface UserBatchResponse {
-  num_received?: number;
-  num_invalid_entries?: number;
-  invalid_entry_samples?: unknown;
-}
+type UserInput = z.infer<z.ZodObject<typeof USER_INPUT>>;
 
 const RULE = z.union([JSON_OBJECT, z.array(JSON_OBJECT)]);
 
@@ -181,7 +182,7 @@ Values that can't be normalized are left out and reported by row index in \`skip
 
 Larger uploads: same session_id on every call, batch_seq 1, 2, 3..., last_batch_flag=true on the final one, all within 90 minutes.`,
     USER_INPUT,
-    run((args) => sendUsers(args.audience_id, "users", "POST", args)),
+    run((args) => uploadInline("add", args)),
   );
 
   writeTool(
@@ -189,7 +190,7 @@ Larger uploads: same session_id on every call, batch_seq 1, 2, 3..., last_batch_
     "remove_users_from_audience",
     "⚠️ WRITE OPERATION — Remove people from a customer-list audience. Same input as add_users_to_audience, except that a row with any invalid value is skipped entirely, so it can't match the wrong person.",
     USER_INPUT,
-    run((args) => sendUsers(args.audience_id, "users", "DELETE", args)),
+    run((args) => uploadInline("remove", args)),
   );
 
   writeTool(
@@ -199,7 +200,7 @@ Larger uploads: same session_id on every call, batch_seq 1, 2, 3..., last_batch_
 
 Rows reported in \`skipped\` are no longer in the audience. Batch 1 starts the replacement, so never resend it mid-session. Don't add or remove users until operation_status is normal again. Not for audiences of 100M+ people.`,
     USER_INPUT,
-    run((args) => sendUsers(args.audience_id, "usersreplace", "POST", args)),
+    run((args) => uploadInline("replace", args)),
     WRITE,
   );
 
@@ -218,56 +219,21 @@ mode 'replace' removes EVERYONE not in the file. The first line must be a header
         .optional()
         .describe("For other header names: { 'Customer Email': 'EMAIL' }."),
     },
-    run(async ({ audience_id, file_path, mode, columns }) => {
-      const { schema, ignored, rowsInFile, prepared } = await preparePeopleFile(
-        file_path,
-        columns,
-      );
-      const total = prepared.data.length;
-      const skipped = summarizeSkipped(prepared);
-      if (total === 0) {
-        throw new MetaApiError({
-          message: `Nothing was sent: no row has a usable value. ${JSON.stringify(skipped)}`,
-        });
+    async (args) => {
+      try {
+        return ok(await uploadFile(args));
+      } catch (err) {
+        if (!(err instanceof AudienceUploadError)) return fail(err);
+        const { error } = errorPayload(err.cause);
+        return {
+          ...ok({
+            error: { ...error, next_step: err.nextStep },
+            progress: err.progress,
+          }),
+          isError: true as const,
+        };
       }
-
-      const session_id = newSessionId();
-      const edge = mode === "replace" ? "usersreplace" : "users";
-      let received = 0;
-      let invalid = 0;
-      for (let start = 0; start < total; start += MAX_ROWS) {
-        const batch_seq = start / MAX_ROWS + 1;
-        try {
-          const res = await postUserBatch(audience_id, edge, "POST", {
-            payload: { schema, data: prepared.data.slice(start, start + MAX_ROWS) },
-            session: {
-              session_id,
-              batch_seq,
-              last_batch_flag: start + MAX_ROWS >= total,
-              estimated_num_total: total,
-            },
-          });
-          received += res.num_received ?? 0;
-          invalid += res.num_invalid_entries ?? 0;
-        } catch (err) {
-          if (err instanceof MetaApiError) {
-            err.message = `Batch ${batch_seq} failed after ${start} of ${total} rows (session ${session_id}): ${err.message}`;
-          }
-          throw err;
-        }
-      }
-      return stripUndefined({
-        audience_id,
-        mode,
-        columns_used: schema,
-        columns_ignored: ignored.length > 0 ? ignored : undefined,
-        rows_in_file: rowsInFile,
-        rows_sent: total,
-        num_received: received,
-        num_invalid_entries: invalid,
-        skipped,
-      });
-    }),
+    },
     WRITE,
   );
 
@@ -386,8 +352,8 @@ const HEADERS: Record<string, z.infer<typeof SCHEMA_FIELD>> = {
   madid: "MADID",
 };
 
-/** Pick the known columns out of a CSV. Errors never quote cell values. Exported for tests. */
-export function readPeople(text: string, columns: Record<string, string> = {}) {
+/** Pick the known columns out of a CSV. Errors never quote cell values. */
+function readPeople(text: string, columns: Record<string, string> = {}) {
   const problem = (message: string) => new MetaApiError({ message });
   const [header = [], ...rows] = parseCsv(text);
   if (rows.length > MAX_FILE_ROWS) {
@@ -413,9 +379,6 @@ export function readPeople(text: string, columns: Record<string, string> = {}) {
   if (schema.length === 0) {
     throw problem("No known column in the header. Map one with `columns`.");
   }
-  if (new Set(schema).size !== schema.length) {
-    throw problem("Two columns map to the same field; keep one of them in the file.");
-  }
   if (schema.some((f) => f === "APPUID" || f === "PAGEUID")) {
     throw problem("APPUID and PAGEUID need add_users_to_audience.");
   }
@@ -427,15 +390,46 @@ export function readPeople(text: string, columns: Record<string, string> = {}) {
 }
 
 /** Returns no raw rows, so personal data is out of scope before the first request. */
-async function preparePeopleFile(path: string, columns?: Record<string, string>) {
+async function prepareFile(
+  intent: Intent,
+  path: string,
+  columns?: Record<string, string>,
+) {
   await localFileSize(path, MAX_FILE_BYTES);
   const { schema, rows, ignored } = readPeople(await readFile(path, "utf8"), columns);
   return {
     schema,
     ignored,
     rowsInFile: rows.length,
-    prepared: prepareRows(schema, rows),
+    people: preparePeople(intent, { schema, rows }),
   };
+}
+
+async function uploadFile(args: {
+  audience_id: string;
+  file_path: string;
+  mode: "add" | "replace";
+  columns?: Record<string, string>;
+}) {
+  const { audience_id, file_path, mode, columns } = args;
+  const { schema, ignored, rowsInFile, people } = await prepareFile(
+    mode,
+    file_path,
+    columns,
+  );
+  const sent = await uploadPeople(audience_id, people);
+  // invalid_entry_samples can hold unhashed IDs from the file, so it's left out.
+  return stripUndefined({
+    audience_id,
+    mode,
+    columns_used: schema,
+    columns_ignored: ignored.length > 0 ? ignored : undefined,
+    rows_in_file: rowsInFile,
+    rows_sent: sent.rows_sent,
+    num_received: sent.num_received,
+    num_invalid_entries: sent.num_invalid_entries,
+    skipped: sent.skipped,
+  });
 }
 
 type Rule = z.infer<typeof RULE>;
@@ -534,135 +528,41 @@ function checkRule(rule: Rule): void {
   if (count > 10) fail(`A rule can have at most 10 entries, got ${count}.`);
 }
 
-type UserEdge = "users" | "usersreplace";
-
-function postUserBatch(
-  audienceId: string,
-  edge: UserEdge,
-  method: "POST" | "DELETE",
-  body: Record<string, unknown>,
-): Promise<UserBatchResponse> {
-  return graphFetch<UserBatchResponse>(`${audienceId}/${edge}`, {
-    method,
-    body,
-    // A second batch 1 would restart the replacement.
-    ...(edge === "usersreplace" && { retries: 0 }),
+function uploadInline(intent: Intent, args: UserInput) {
+  const { session_id, batch_seq, last_batch_flag, estimated_num_total } = args;
+  return uploadPeople(args.audience_id, prepareInline(intent, args), {
+    session_id,
+    batch_seq,
+    last_batch_flag,
+    estimated_num_total,
   });
 }
 
-async function sendUsers(
-  audienceId: string,
-  edge: UserEdge,
-  method: "POST" | "DELETE",
-  args: UserInput,
-) {
-  const { body, prepared } = buildUserUpload(args, method === "DELETE");
-  const res = await postUserBatch(audienceId, edge, method, body);
-  return stripUndefined({
-    audience_id: audienceId,
-    session_id: body.session.session_id,
-    batch_seq: body.session.batch_seq,
-    last_batch_flag: body.session.last_batch_flag,
-    rows_sent: prepared.data.length,
-    num_received: res.num_received,
-    num_invalid_entries: res.num_invalid_entries,
-    invalid_entry_samples: res.invalid_entry_samples,
-    skipped: summarizeSkipped(prepared),
-  });
-}
-
-/** Exported for testing. */
-export function buildUserUpload(args: UserInput, wholeRows = false) {
-  const { schema, data } = normalizeUserInputs(args);
+function prepareInline(intent: Intent, args: UserInput) {
+  const { schema, rows } = normalizeUserInputs(args);
   const problem = (message: string) => new MetaApiError({ message });
-  if (schema.length === 0 || data.length === 0) {
+  if (schema.length === 0 || rows.length === 0) {
     throw problem(
       "No users given: pass one of emails / phones / external_ids / madids, or both `schema` and `data`.",
     );
   }
-  if (data.length > MAX_ROWS) {
+  if (rows.length > BATCH_ROWS) {
     throw problem(
-      `Max ${MAX_ROWS} rows per call, got ${data.length}. Split it into batches with a shared session_id.`,
+      `Max ${BATCH_ROWS} rows per call, got ${rows.length}. Split it into batches with a shared session_id.`,
     );
   }
-  if (new Set(schema).size !== schema.length) {
-    throw problem("`schema` has a duplicate column.");
-  }
-  if (schema.includes("PAGEUID") && schema.length > 1) {
-    throw problem("PAGEUID must be the only column.");
-  }
-  if (schema.includes("PAGEUID") !== !!args.page_ids?.length) {
-    throw problem("PAGEUID and page_ids must be used together.");
-  }
-  if (schema.includes("APPUID") !== !!args.app_ids?.length) {
-    throw problem("APPUID and app_ids must be used together.");
-  }
-  if ((args.batch_seq ?? 1) > 1 && args.session_id === undefined) {
-    throw problem("batch_seq above 1 needs the session_id of the first batch.");
-  }
-
-  const prepared = prepareRows(schema, data, { wholeRows });
-  if (prepared.data.length === 0) {
-    const reasons = JSON.stringify(summarizeSkipped(prepared));
-    throw problem(`Nothing was sent: no row has a usable value. ${reasons}`);
-  }
-
-  const body = {
-    payload: stripUndefined({
-      schema,
-      data: prepared.data,
-      app_ids: args.app_ids,
-      page_ids: args.page_ids,
-      is_raw: schema.includes("PAGEUID") ? true : undefined,
-    }),
-    session: {
-      session_id: args.session_id ?? newSessionId(),
-      batch_seq: args.batch_seq ?? 1,
-      last_batch_flag: args.last_batch_flag ?? args.batch_seq === undefined,
-      ...(args.estimated_num_total !== undefined && {
-        estimated_num_total: args.estimated_num_total,
-      }),
-    },
-  };
-  return { body, prepared };
-}
-
-const MAX_REPORTED_ROWS = 100;
-
-/** Counts and input row indexes, never the values themselves. */
-function summarizeSkipped({ skippedRows, problems }: PreparedRows) {
-  const entries = Object.entries(problems);
-  if (entries.length === 0) return undefined;
-  const list = (rows: number[]) => ({
-    count: rows.length,
-    rows: rows.slice(0, MAX_REPORTED_ROWS),
-    ...(rows.length > MAX_REPORTED_ROWS && { rows_truncated: true }),
-  });
-  return {
-    rows_not_sent: list(skippedRows),
-    problems: Object.fromEntries(entries.map(([reason, rows]) => [reason, list(rows)])),
-  };
-}
-
-/** Random 53-bit ID: a timestamp can collide between parallel uploads. */
-function newSessionId(): number {
-  const [high, low] = crypto.getRandomValues(new Uint32Array(2));
-  return (high % 2 ** 21) * 2 ** 32 + low || 1;
+  const { app_ids, page_ids } = args;
+  return preparePeople(intent, { schema, rows, app_ids, page_ids });
 }
 
 /**
- * Convert the user-input modes into one { schema, data } pair: either `schema` +
+ * Convert the user-input modes into one { schema, rows } pair: either `schema` +
  * `data`, or exactly one shortcut array whose values become one-column rows.
  *
  * Combining modes is rejected: zipping arrays would have to guess whether
  * arr[i] entries are the same person.
  */
-function normalizeUserInputs(
-  args: Pick<
-    UserInput,
-    "emails" | "phones" | "external_ids" | "madids" | "schema" | "data"
-  >,
-): { schema: string[]; data: Cell[][] } {
+function normalizeUserInputs(args: UserInput): { schema: string[]; rows: Cell[][] } {
   const shortcuts: [string, string[] | undefined][] = [
     ["EMAIL", args.emails],
     ["PHONE", args.phones],
@@ -677,8 +577,8 @@ function normalizeUserInputs(
       "Pass only one of emails / phones / external_ids / madids / schema + data. For several columns per person use schema: ['EMAIL','PHONE'] with data: [['a@b.com','+1...'], ...].",
     );
   }
-  if (hasTable) return { schema: [...(args.schema ?? [])], data: args.data ?? [] };
-  if (populated.length === 0) return { schema: [], data: [] };
+  if (hasTable) return { schema: args.schema ?? [], rows: args.data ?? [] };
+  if (populated.length === 0) return { schema: [], rows: [] };
   const [field, values] = populated[0];
-  return { schema: [field], data: (values ?? []).map((v) => [v]) };
+  return { schema: [field], rows: (values ?? []).map((v) => [v]) };
 }
